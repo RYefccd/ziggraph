@@ -17,7 +17,7 @@
 |---|---|---|
 | M0 | Zig 基础 + Value/内存模型 | ✅ 2026-09-24 |
 | M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
-| M2 | 执行引擎(迭代器→向量化→morsel) | ⬜ 下一步 |
+| M2 | 执行引擎(迭代器→向量化→morsel) | 📐 已细化待执行(见下方分节) |
 | M3 | 解析器 + 计划生成 + RBO | ⬜ |
 | M4 | 图算法物理算子 | ⬜ |
 | M5 | WAL 持久化 | ⬜ |
@@ -107,28 +107,66 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 
 参考:[LSMGraph (arXiv 2024)](https://arxiv.org/abs/2411.11971) · [BACH (ACM)](https://dl.acm.org) · [VCSR](https://www.semanticscholar.org) · [ByteGraph (VLDB 2022)](https://vldb.org) · [Kuzu (CIDR)](https://cidrdb.org) / [kuzudb/kuzu](https://github.com/kuzudb/kuzu) · [KV 之上的高性能图存储 (2024)](https://www.sciopen.com) · [RailwayDB (Yale)](https://www.cs.yale.edu)
 
-## M2:执行引擎——路线核心(5–6 周)
+## M2:执行引擎——路线核心(5–6 周)📐 已细化,待执行
 
-三个递进版本,每一步都跑同一组基准:
+> 前置发现(2026-09-24 确认):Zig 0.16 std **已无 `Thread.Pool`/`WaitGroup`**,线程 API 仅剩基础 `spawn`/`getCpuCount`。morsel 调度器自写(~100 行),这本来就是学习重点——Nebula 的 PriorityThreadManager 也是自研的。
 
-1. **v1 Volcano 迭代器**(1 周):`Scan → Expand → Filter → Project → Aggregate`,open/next/close。慢,但是基线
-2. **v2 向量化**(2–3 周):批 1024 列式批(SoA + NULL 位图),算子间传 batch;`@Vector` SIMD 过滤、branchless null-mask
-3. **v3 morsel 并行**(1–2 周):`std.Thread.Pool` + WaitGroup,顶点 batch 切 morsel 分发,聚合 per-thread partial → merge;测吞吐随 1/2/4/8 线程扩展曲线
+固定基准查询集(三版执行器跑同一组,属性数据由 M2.0 提供):
+- **Q1** 点查属性:全表扫顶点 + `age > X` + count
+- **Q2** 1 跳:GetVertex(seed 集)→ Expand → `weight > w` 过滤 + count/sum
+- **Q3** 2 跳 + Dedup(dst) + count
+- **Q4** 3 跳扇出 + count(内存水位与 dedup 结构的考验)
 
-**固定基准查询集(全程使用)**:
-- Q1 点查属性
-- Q2 1 跳 + filter + count
-- Q3 2 跳 + dedup
-- Q4 3 跳扇出(考验 dedup 数据结构:哈希 vs bitmap)
+### M2.0 属性数据与存储 trait(3–5 天)
 
-**验收清单**:
-- [ ] v1→v2 每行指令数下降(IPC / 每算子耗时对比)
-- [ ] v3 线程扩展曲线 + 拐点解释(内存带宽?原子争用?)
-- [ ] 与同机 Nebula、Kuzu 对比同构查询
+- **拓扑/属性分离**:`CompactEdge` 保持 8B 不动(M1 数字不失效);边属性 `weight: []f64` 与 `edges` **同序散射**,顶点属性 `age: []u32` 按稠密索引对齐——实践"属性列存靠 idx 关联 CSR"(Kuzu 同构做法)
+- **Storage trait**:comptime 泛型接口(`neighbors(idx)` + 属性列访问),`Csr` 与 `SortedKv` 双后端,为"布局 × 执行模型"交叉实验铺路
+- 文件:`src/exec/mod.zig`、`src/exec/batch.zig`、`graph.zig` 扩展 `buildWithProps`
 
-**对照 Nebula**:`src/graph/executor/`(Executor.cpp:767 runMultiJobs 即 morsel 思想)、`src/graph/context/iterator/`、`src/storage/exec/EdgeNode.h`(下推算子、skipDecode_ 优化)
+### M2.1 v1 Volcano 行式迭代器(1 周)
 
-**阅读**:Volcano(Graefe 1994)、MonetDB/X100(Boncz 2005)、Morsel-Driven Parallelism(Leis 2014)
+- open/next/close,Row = `[]Value`(M0 类型);算子:GetVertex / Expand / Filter(逐行调 `expr.eval`) / Project / Aggregate(count/sum + group-by 开放寻址哈希)/ Limit / Dedup
+- 慢是特性不是 bug:行式 + per-row 间接调用 + tagged union 解包,构成"每行开销"的基线
+- 文件:`src/exec/volcano.zig`
+
+### M2.2 v2 向量化(2–3 周,核心)
+
+- `DataBatch`:SoA 列 + NULL 位图,批 1024;算子接口改 `nextBatch`
+- **Expand 两阶段物化**(变长输出是图向量化与关系向量化最大的差异点):gather(度数前缀和 → 总输出行数)→ materialize(broadcast 输入列 + append dst 列);输出超批则分段 flush;hub 顶点(度数可达 69k)按"边数预算"单独成段
+- Filter:整列求值 → selection vector;`@Vector` SIMD 比较;branchless null-mask(位运算)
+- 表达式列化:Expr 树按列解释执行,与 M0 行式 `eval` 的语义等价(null 三值逻辑)由随机行等价性测试保障
+- Aggregate:向量化累积;group-by 分区哈希
+- 文件:`src/exec/vec.zig`
+
+### M2.3 v3 morsel 并行(1–2 周)
+
+- 自写 worker pool:N 个 spawn 线程 + 全局原子游标抢 morsel(morsel = 顶点区间,按累计边数切分防 hub 倾斜)
+- Aggregate/Dedup:per-thread partial → merge,与共享 striped hash 两种实现对比测争用
+- 基准:1/2/4/8 线程吞吐扩展曲线 + 拐点归因(内存带宽?原子争用?)
+- 文件:`src/exec/parallel.zig`
+
+### M2.4 基准固化与报告
+
+- 矩阵:Q1–Q4 × {volcano, vec, vec+par} × {Csr}(可选 + SortedKv 交叉)
+- **框架税核算**:vec Expand 的 ns/edge 对比 M1"稠密直达"扫描(1–4 ns/边)——差距就是执行框架引入的开销
+- 结果写入本节(同 M1 格式);bench 增加 `--exec volcano|vec|par` 参数
+
+### 验收清单
+
+- [ ] 三版执行器对 Q1–Q4 **结果完全一致**(等价性测试——执行引擎最重要的测试模式)
+- [ ] v2 相对 v1:Q2/Q3 至少 5×
+- [ ] v3 线程扩展曲线 + 拐点解释
+- [ ] 框架税:vec Expand ns/edge ≤ M1 直达扫描 × 3
+- [ ] 新增单元测试 Debug + ReleaseFast 双过
+
+### 已识别风险
+
+1. 变长 expand 输出行数不可预测 → 分段 flush 策略先行设计,再写算子
+2. 表达式列化的语义漂移(null 三值逻辑)→ 随机行生成器做行式/列式等价性测试
+3. 线程 API 裸奔(std 无 Pool)→ worker pool 自写,备选方案:原子游标抢任务(最简)
+4. Windows 无 perf 硬件计数器 → 指令数对照放 WSL2;本机以 ns/edge 与扩展曲线为准
+
+**对照 Nebula / 阅读**:`src/graph/executor/`(`Query.h` 算子族、`Executor.cpp:767` runMultiJobs 即 morsel 思想)、`src/graph/context/iterator/`(SequentialIter 行式 ≈ 我们 v1;**Nebula 没有向量化层,v2 是"超越参照系"的一步**)、`src/storage/exec/EdgeNode.h`(下推算子、skipDecode_ 优化)。论文:Volcano(Graefe 1994)、X100(Boncz CIDR 2005)、Morsel(Leis SIGMOD 2014)、DuckDB(SIGMOD 2020)
 
 ## M3:前端——解析、计划、规则优化(3–4 周)
 
