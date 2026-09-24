@@ -148,13 +148,14 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 - **Expand 两阶段物化**(变长输出是图向量化与关系向量化最大的差异点):gather(度数前缀和 → 总输出行数)→ materialize(broadcast 输入列 + append dst 列);输出超批则分段 flush;hub 顶点(度数可达 69k)按"边数预算"单独成段
 - Filter:整列求值 → selection vector;`@Vector` SIMD 比较;branchless null-mask(位运算)
 - 表达式列化:Expr 树按列解释执行,与 M0 行式 `eval` 的语义等价(null 三值逻辑)由随机行等价性测试保障
+- **Dedup A/B(D7 共识)**:CSR 后端 bitmap(n bits test-and-set)vs 开放寻址哈希,均匀图 Q3 上对比——初始路线"哈希 vs bitmap"悬案的数据化解答
 - Aggregate:向量化累积;group-by 分区哈希
 - 文件:`src/exec/vec.zig`
 
 ### M2.3 v3 morsel 并行(1–2 周)
 
-- 自写 worker pool:N 个 spawn 线程 + 全局原子游标抢 morsel(morsel = 顶点区间,按累计边数切分防 hub 倾斜)
-- Aggregate/Dedup:per-thread partial → merge,与共享 striped hash 两种实现对比测争用
+- 自写 worker pool:N 个 spawn 线程 + 全局原子游标抢 morsel(morsel = 顶点区间,按累计边数切分防 hub 倾斜,D6 ✅)
+- Aggregate/Dedup:per-thread partial → merge(D8 ✅ 简化:不做 striped 共享哈希)
 - 基准:1/2/4/8 线程吞吐扩展曲线 + 拐点归因(内存带宽?原子争用?)
 - 文件:`src/exec/parallel.zig`
 
