@@ -17,7 +17,7 @@
 |---|---|---|
 | M0 | Zig 基础 + Value/内存模型 | ✅ 2026-09-24 |
 | M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
-| M2 | 执行引擎(迭代器→向量化→morsel) | 📐 已细化待执行(见下方分节) |
+| M2 | 执行引擎(迭代器→向量化→morsel) | 🔨 M2.0/M2.1 ✅(2026-09-24),M2.2–M2.4 待做 |
 | M3 | 解析器 + 计划生成 + RBO | ⬜ |
 | M4 | 图算法物理算子 | ⬜ |
 | M5 | WAL 持久化 | ⬜ |
@@ -117,17 +117,30 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 - **Q3** 2 跳 + Dedup(dst) + count
 - **Q4** 3 跳扇出 + count(内存水位与 dedup 结构的考验)
 
-### M2.0 属性数据与存储 trait(3–5 天)
+### M2.0 属性数据与存储 trait(3–5 天)✅ 2026-09-24
 
-- **拓扑/属性分离**:`CompactEdge` 保持 8B 不动(M1 数字不失效);边属性 `weight: []f64` 与 `edges` **同序散射**,顶点属性 `age: []u32` 按稠密索引对齐——实践"属性列存靠 idx 关联 CSR"(Kuzu 同构做法)
-- **Storage trait**:comptime 泛型接口(`neighbors(idx)` + 属性列访问),`Csr` 与 `SortedKv` 双后端,为"布局 × 执行模型"交叉实验铺路
-- 文件:`src/exec/mod.zig`、`src/exec/batch.zig`、`graph.zig` 扩展 `buildWithProps`
+- **拓扑/属性分离**:`CompactEdge` 保持 8B 不动(M1 数字不失效);边属性 `weight: []f64` 与 `edges` **同序散射**,顶点属性 `age: []i64` 按稠密索引对齐——实践"属性列存靠 idx 关联 CSR"(Kuzu 同构做法)
+- **Storage trait**:运行时 vtable 五方法(numVertices/degree/expandInto/indexOfVid/vertexAge),`Csr` 与 `SortedKvWeighted`(32B key + f64 value 平行排序)双后端,bench 用参数切换
+- **Q1–Q4 参照实现**(`ref.zig`,朴素标量 = 正确性 oracle)+ 手算用例钉死语义
+- 交付:`src/exec/mod.zig`(trait)、`src/exec/batch.zig`(SoA 列批 + NULL 位图)、`src/exec/ref.zig`、`graph.zig` 的 `PropertyGraph`、`kvstore.zig` 的 `SortedEdgeKvWeighted`
+- 设计选项见 `DECISIONS.md`(D1–D10,待复核)
 
-### M2.1 v1 Volcano 行式迭代器(1 周)
+### M2.1 v1 Volcano 行式迭代器(1 周)✅ 2026-09-24
 
-- open/next/close,Row = `[]Value`(M0 类型);算子:GetVertex / Expand / Filter(逐行调 `expr.eval`) / Project / Aggregate(count/sum + group-by 开放寻址哈希)/ Limit / Dedup
-- 慢是特性不是 bug:行式 + per-row 间接调用 + tagged union 解包,构成"每行开销"的基线
-- 文件:`src/exec/volcano.zig`
+- open/next/close vtable 算子:ScanAge / Seeds / Expand(每边一行,2×Value arena 分配)/ Filter(逐行 `expr.eval`)/ Dedup(开放寻址)/ count/countSum 终端;Q1–Q4 手工接线
+- **v1 基线实测**(scale 20 / 16.7M 边,median ns/row):
+
+| query | 幂律图 | 均匀图 | 说明 |
+|---|---:|---:|---|
+| Q1 扫顶点+过滤 | 91.9 | 71.8 | 每行 = tagged union 解包 + 谓词调用 |
+| Q2 1跳+过滤+聚合 | 181.9 | 138.9 | 行分配主导 |
+| Q3 2跳+dedup | 171.7 | **297.2** | 均匀图随机访问 + 哈希 dedup 双重 cache 敌意 |
+| Q4 3跳+计数 | 48.4 | 57.3 | 纯吞吐型,行小 |
+
+- **两条实证教训(2026-09-24,双双由"三方对照 + panic 断言"抓获)**:
+  1. **ref Q3 use-after-realloc**:外层迭代 `sc.dsts[0..d1]`,循环体内 `sc.expand` realloc 同一 scratch——按 Zig 语义旧切片失效;arena 在特定分配历史下把回滚空间复用给新缓冲,外层读到被覆写的 hop1(少计 2)。测试二进制因 arena 布局"运气"未复现,**bench 二进制稳定复现**。教训:跨 realloc 持有切片 = UB;迭代前复制到独立缓冲
+  2. **volcano Q4 静默 OOM 截断**:`alloc catch return null` 把分配失败当流结束,count 少了近一半(121M vs 229M)。教训:**OOM/错误绝不能伪装成正常语义**;现一律 @panic。也顺带展示了行式模型的本质局限:每路径物化 32B,scale 20 的 Q4 需要 ~7GB/千万路径,基准口径压至 4 起点 × 5k 工作量上限
+- 调试方法论沉淀:**三方对照(实现A/实现B/朴素真值)+ 失配即 panic**,比单测断言强得多——两条 bug 都是它抓的
 
 ### M2.2 v2 向量化(2–3 周,核心)
 

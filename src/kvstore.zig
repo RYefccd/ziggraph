@@ -61,7 +61,7 @@ pub const SortedEdgeKv = struct {
         return std.mem.order(u8, &a, &b) == .lt;
     }
 
-    fn fillKey(out: *[key_len]u8, src: u32, dst: u32) void {
+    pub fn fillKey(out: *[key_len]u8, src: u32, dst: u32) void {
         out[0] = type_byte;
         std.mem.writeInt(u24, out[1..4], part_id, .big);
         std.mem.writeInt(u64, out[4..12], src, .big);
@@ -90,6 +90,84 @@ pub const SortedEdgeKv = struct {
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (std.mem.order(u8, self.records[mid][0..prefix_len], prefix) != .gt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+};
+
+/// M2.0:带边属性(value)的排序 KV(DECISIONS D4)。
+/// 真实 Nebula 把属性放 KV 的 value;这里 key 32B + f64 value 一起排序搬运,
+/// 保留上方 32B 纯 key 版本不动——M1 的布局基线数字不因此失效。
+pub const WeightedRecord = struct {
+    key: [key_len]u8,
+    weight: f64,
+};
+
+pub const SortedEdgeKvWeighted = struct {
+    records: []WeightedRecord,
+
+    pub fn build(a: std.mem.Allocator, raw: []const RawEdge, weights: []const f64) !SortedEdgeKvWeighted {
+        std.debug.assert(raw.len == weights.len);
+        const records = try a.alloc(WeightedRecord, raw.len);
+        for (raw, weights, records) |e, w, *r| {
+            SortedEdgeKv.fillKey(&r.key, e.src, e.dst);
+            r.weight = w;
+        }
+        std.sort.pdq(WeightedRecord, records, {}, recLessThan);
+        return .{ .records = records };
+    }
+
+    pub const Range = struct { lo: usize, hi: usize };
+
+    pub fn scanSrc(self: *const SortedEdgeKvWeighted, src: u32) Range {
+        var prefix: [prefix_len]u8 = undefined;
+        prefix[0] = type_byte;
+        std.mem.writeInt(u24, prefix[1..4], part_id, .big);
+        std.mem.writeInt(u64, prefix[4..12], src, .big);
+        return .{ .lo = self.lowerBound(&prefix), .hi = self.upperBound(&prefix) };
+    }
+
+    pub fn dstAt(self: *const SortedEdgeKvWeighted, i: usize) u32 {
+        const v = std.mem.readInt(u64, self.records[i].key[24..32], .big);
+        return @intCast(v);
+    }
+
+    pub fn weightAt(self: *const SortedEdgeKvWeighted, i: usize) f64 {
+        return self.records[i].weight;
+    }
+
+    pub fn numEdges(self: *const SortedEdgeKvWeighted) usize {
+        return self.records.len;
+    }
+
+    fn recLessThan(_: void, x: WeightedRecord, y: WeightedRecord) bool {
+        return std.mem.order(u8, &x.key, &y.key) == .lt;
+    }
+
+    fn lowerBound(self: *const SortedEdgeKvWeighted, prefix: *const [prefix_len]u8) usize {
+        var lo: usize = 0;
+        var hi: usize = self.records.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (std.mem.order(u8, self.records[mid].key[0..prefix_len], prefix) == .lt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn upperBound(self: *const SortedEdgeKvWeighted, prefix: *const [prefix_len]u8) usize {
+        var lo: usize = 0;
+        var hi: usize = self.records.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (std.mem.order(u8, self.records[mid].key[0..prefix_len], prefix) != .gt) {
                 lo = mid + 1;
             } else {
                 hi = mid;

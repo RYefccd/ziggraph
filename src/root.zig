@@ -14,6 +14,7 @@ pub const graph = @import("graph.zig");
 pub const kvstore = @import("kvstore.zig");
 pub const rowcodec = @import("rowcodec.zig");
 pub const bench = @import("bench.zig");
+pub const exec = @import("exec/mod.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -26,4 +27,5 @@ test {
     _ = kvstore;
     _ = rowcodec;
     _ = bench;
+    _ = exec;
 }

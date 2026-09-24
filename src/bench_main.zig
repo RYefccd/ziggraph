@@ -25,6 +25,7 @@ const Config = struct {
     two_hop_srcs: usize = 1024,
     rounds: usize = 5,
     kind: enum { kronecker, uniform, both } = .kronecker,
+    exec: enum { none, volcano } = .none,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -83,6 +84,13 @@ fn parseArgs(args: []const []const u8) ?Config {
                 cfg.kind = .uniform;
             } else if (eql(args[i], "both")) {
                 cfg.kind = .both;
+            } else return null;
+        } else if (eql(a, "--exec") and i + 1 < args.len) {
+            i += 1;
+            if (eql(args[i], "volcano")) {
+                cfg.exec = .volcano;
+            } else if (eql(args[i], "none")) {
+                cfg.exec = .none;
             } else return null;
         } else if (eql(a, "--help")) {
             return null;
@@ -335,6 +343,195 @@ fn runKind(w: anytype, io: Io, cfg: Config, kind: []const u8) !void {
     kv2hopStep(&c2k);
     const t2k = try zg.bench.measure(io, Kv2Hop, &c2k, kv2hopStep, 3, @min(cfg.rounds, 3));
     try zg.bench.printLine(w, "KV  2-hop(每跳二分)", t2k, c2k.edges, "edge");
+
+    if (cfg.exec == .volcano) try runExecBench(w, io, cfg, &csr, raw, kind);
+}
+
+/// M2.1:volcano 执行引擎基准(结果与 ref 由 @panic 硬对齐)
+fn runExecBench(w: anytype, io: Io, cfg: Config, csr: *const Graph.Csr, raw: []const RawEdge, kind: []const u8) !void {
+    const galloc = std.heap.smp_allocator;
+    var ex_arena = std.heap.ArenaAllocator.init(galloc);
+    defer ex_arena.deinit();
+    const a = ex_arena.allocator();
+
+    // 边权重(输入序)→ 属性图(D4:拓扑/属性分离)
+    const weights = try a.alloc(f64, raw.len);
+    var wr = zg.datagen.Splitmix64.init(cfg.seed +% 7);
+    for (weights) |*x| x.* = @as(f64, @floatFromInt(wr.next() % 1000)) / 1000.0;
+    const pg = try a.create(zg.graph.PropertyGraph);
+    pg.* = try zg.graph.PropertyGraph.build(a, raw, weights, cfg.seed +% 8);
+    const st = zg.exec.Storage.fromPropertyGraph(pg);
+
+    // 起点集:Q2 随机(有出边);Q3/Q4 工作量受限采样(D10)
+    var srng = zg.datagen.Splitmix64.init(cfg.seed +% 9);
+    const q2_idx = try a.alloc(u32, 1024);
+    const q2_seeds = try a.alloc(u32, 1024);
+    {
+        var got: usize = 0;
+        while (got < q2_idx.len) {
+            const idx: u32 = @intCast(srng.next() % csr.numVertices());
+            if (csr.degree(idx) > 0) {
+                q2_idx[got] = idx;
+                q2_seeds[got] = @intCast(csr.vids[idx]);
+                got += 1;
+            }
+        }
+    }
+    var r3 = zg.datagen.Splitmix64.init(cfg.seed +% 10);
+    const idx3 = try selectTwoHopSrcs(a, csr, 1_000_000, 256, &r3);
+    const q3_seeds = try a.alloc(u32, idx3.len);
+    for (idx3, q3_seeds) |i, *s| s.* = @intCast(csr.vids[i]);
+    var r4 = zg.datagen.Splitmix64.init(cfg.seed +% 11);
+    // Q4 是行式模型的"本质局限"展品:每条路径物化一行(32B),scale 20 的
+    // hub(69k 度)× 大工作量会需要几十 GB——口径压小,量级仍够对照
+    const idx4 = try selectTwoHopSrcs(a, csr, 5_000, 4, &r4);
+    const q4_seeds = try a.alloc(u32, idx4.len);
+    for (idx4, q4_seeds) |i, *s| s.* = @intCast(csr.vids[i]);
+
+    const expect = try zg.exec.ref.runAll(a, st, .{
+        .q2_seeds = q2_seeds,
+        .q3_seeds = q3_seeds,
+        .q4_seeds = q4_seeds,
+    });
+
+    // 单位口径:Q1=顶点数;Q2=Σdeg(seeds);Q3=hop2 行数;Q4=路径数
+    const u_q1: u64 = @intCast(st.numVertices());
+    const u_q2 = hop1Edges(csr, q2_idx);
+    const u_q3 = hop2Edges(csr, idx3);
+    const u_q4 = expect.q4_paths;
+
+    var qa = zg.query.QueryArena.init(galloc);
+    defer qa.deinit();
+
+    const Ctx = struct {
+        qa: *zg.query.QueryArena,
+        st: zg.exec.Storage,
+        which: u8,
+        q2_seeds: []const u32,
+        q4_seeds: []const u32,
+        expect: zg.exec.ref.Result,
+        aux_a: std.mem.Allocator = undefined,
+        raw: []const RawEdge = undefined,
+
+        fn step(self: *@This()) void {
+            self.qa.reset();
+            const al = self.qa.allocator();
+            switch (self.which) {
+                1 => {
+                    const c = zg.exec.volcano.q1(al, self.st, 50) catch @panic("q1");
+                    if (c != self.expect.q1_count) @panic("Q1 与 ref 不一致");
+                },
+                2 => {
+                    const r = zg.exec.volcano.q2(al, self.st, self.q2_seeds, 0.5) catch @panic("q2");
+                    if (r.count != self.expect.q2_count or r.sum != self.expect.q2_sum) @panic("Q2 与 ref 不一致");
+                },
+                3 => {
+                    const c = zg.exec.volcano.q3(al, self.st, self.q2_seeds) catch @panic("q3");
+                    if (c != self.expect.q3_distinct) {
+                        const truth = q3Naive(self.aux_a, self.raw, self.q2_seeds) catch 0;
+                        std.debug.print("Q3 mismatch: volcano={d} ref={d} naive_truth={d} seeds={d}\n", .{ c, self.expect.q3_distinct, truth, self.q2_seeds.len });
+                        @panic("Q3 与 ref 不一致");
+                    }
+                },
+                else => {
+                    const c = zg.exec.volcano.q4(al, self.st, self.q4_seeds) catch @panic("q4");
+                    if (c != self.expect.q4_paths) {
+                        const truth = q4Naive(self.aux_a, self.raw, self.q4_seeds) catch 0;
+                        std.debug.print("Q4 mismatch: volcano={d} ref={d} naive_truth={d} seeds={d}\n", .{ c, self.expect.q4_paths, truth, self.q4_seeds.len });
+                        @panic("Q4 与 ref 不一致");
+                    }
+                },
+            }
+        }
+    };
+
+    try w.print("\n[exec {s}] volcano(CSR 后端)——每步与 ref 对齐,失配即 panic\n", .{kind});
+    try zg.bench.printHeader(w, "row");
+
+    var c1 = Ctx{ .qa = &qa, .st = st, .which = 1, .q2_seeds = q2_seeds, .q4_seeds = q4_seeds, .expect = expect };
+    c1.step();
+    const t1 = try zg.bench.measure(io, Ctx, &c1, Ctx.step, 10, cfg.rounds);
+    try zg.bench.printLine(w, "Q1 volcano(扫顶点+过滤)", t1, u_q1, "row");
+
+    var c2 = Ctx{ .qa = &qa, .st = st, .which = 2, .q2_seeds = q2_seeds, .q4_seeds = q4_seeds, .expect = expect };
+    c2.step();
+    const t2 = try zg.bench.measure(io, Ctx, &c2, Ctx.step, 10, cfg.rounds);
+    try zg.bench.printLine(w, "Q2 volcano(1跳+过滤+聚合)", t2, u_q2, "row");
+
+    var c3 = Ctx{ .qa = &qa, .st = st, .which = 3, .q2_seeds = q3_seeds, .q4_seeds = q4_seeds, .expect = expect, .aux_a = a, .raw = raw };
+    c3.step();
+    const t3 = try zg.bench.measure(io, Ctx, &c3, Ctx.step, 5, cfg.rounds);
+    try zg.bench.printLine(w, "Q3 volcano(2跳+dedup)", t3, u_q3, "row");
+
+    var c4 = Ctx{ .qa = &qa, .st = st, .which = 4, .q2_seeds = q3_seeds, .q4_seeds = q4_seeds, .expect = expect, .aux_a = a, .raw = raw };
+    c4.step();
+    const t4 = try zg.bench.measure(io, Ctx, &c4, Ctx.step, 3, @min(cfg.rounds, 3));
+    try zg.bench.printLine(w, "Q4 volcano(3跳+计数)", t4, u_q4, "row");
+
+    try w.print("results: Q1={d} Q2={d}/{d:.3} Q3={d} Q4={d}  (volcano == ref)\n", .{ expect.q1_count, expect.q2_count, expect.q2_sum, expect.q3_distinct, expect.q4_paths });
+}
+
+/// 第三方真值:直接扫原始边表(诊断用)
+fn q4Naive(a: std.mem.Allocator, raw: []const RawEdge, seeds: []const u32) !u64 {
+    var paths: u64 = 0;
+    for (seeds) |vid| {
+        var f1: std.ArrayList(u32) = .empty;
+        defer f1.deinit(a);
+        for (raw) |e| {
+            if (e.src == vid) try f1.append(a, e.dst);
+        }
+        var f2: std.ArrayList(u32) = .empty;
+        defer f2.deinit(a);
+        for (f1.items) |v1| {
+            for (raw) |e| {
+                if (e.src == v1) try f2.append(a, e.dst);
+            }
+        }
+        for (f2.items) |v2| {
+            for (raw) |e| {
+                if (e.src == v2) paths += 1;
+            }
+        }
+    }
+    return paths;
+}
+
+fn hop1Edges(csr: *const Graph.Csr, idxs: []const u32) u64 {
+    var t: u64 = 0;
+    for (idxs) |i| t += csr.degree(i);
+    return t;
+}
+
+/// 第三方真值:直接扫原始边表(诊断用)
+fn q3Naive(a: std.mem.Allocator, raw: []const RawEdge, seeds: []const u32) !u64 {
+    const VidIdx = zg.graph.VidIndex;
+    var set = try VidIdx.init(a, 4096);
+    for (seeds) |vid| {
+        var f1: std.ArrayList(u32) = .empty;
+        defer f1.deinit(a);
+        for (raw) |e| {
+            if (e.src == vid) try f1.append(a, e.dst);
+        }
+        for (f1.items) |v1| {
+            var f2: std.ArrayList(u32) = .empty;
+            defer f2.deinit(a);
+            for (raw) |e| {
+                if (e.src == v1) try f2.append(a, e.dst);
+            }
+            for (f2.items) |v2| {
+                if (set.get(v2) == null) _ = try set.put(v2);
+            }
+        }
+    }
+    return set.count;
+}
+
+fn hop2Edges(csr: *const Graph.Csr, idxs: []const u32) u64 {
+    var t: u64 = 0;
+    for (idxs) |i| {
+        for (csr.neighbors(i)) |e| t += csr.degree(e.dst);
+    }
+    return t;
 }
 
 /// 2 跳工作量 = Σ deg(邻居)。随机采样,收工作量在 (0, cap] 的 want 个稠密索引

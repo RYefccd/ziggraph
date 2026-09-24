@@ -156,6 +156,41 @@ pub const Csr = struct {
     }
 };
 
+/// 属性图(M2.0):CSR 拓扑 + 属性列存。
+/// 拓扑保持 8B/边不变(M1 布局数字不失效);边属性与 csr.edges **同序散射**,
+/// 顶点属性按稠密索引对齐——"属性列靠 idx 关联 CSR"(Kuzu 同构,见 DECISIONS D4/D5)。
+pub const PropertyGraph = struct {
+    csr: Csr,
+    /// len == csr.edges.len,与 edges 同序(同一次游标散射对齐)
+    edge_weight: []f64,
+    /// len == numVertices,按稠密索引
+    vertex_age: []i64,
+
+    /// weights_in 为输入序权重(与 raw 一一对应);age 由 seed 派生(可覆写)
+    pub fn build(a: std.mem.Allocator, raw: []const RawEdge, weights_in: []const f64, age_seed: u64) !PropertyGraph {
+        std.debug.assert(weights_in.len == raw.len);
+        const csr = try Csr.build(a, raw);
+
+        // 与 Csr.build 的散射逻辑重放同一游标,保证 weight 与 edge 对位
+        const n = csr.numVertices();
+        const weights = try a.alloc(f64, raw.len);
+        const cursor = try a.alloc(u64, n);
+        defer a.free(cursor);
+        @memcpy(cursor, csr.offsets[0..n]);
+        for (raw, weights_in) |e, w| {
+            const si = csr.index.get(e.src).?;
+            weights[cursor[si]] = w;
+            cursor[si] += 1;
+        }
+
+        const ages = try a.alloc(i64, n);
+        var rng = @import("datagen.zig").Splitmix64.init(age_seed);
+        for (ages) |*x| x.* = @intCast(rng.next() % 100);
+
+        return .{ .csr = csr, .edge_weight = weights, .vertex_age = ages };
+    }
+};
+
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------

@@ -26,17 +26,22 @@ zig build bench -Doptimize=ReleaseFast -- [--scale 20 --kind both]   # M1 布局
 
 Zig 版本:**0.16.0**(钉住,见 ROADMAP)。
 
-## 当前状态:M1 ✅(2026-09-24)
+## 当前状态:M2 🔨(M2.0/M2.1 ✅ 2026-09-24)
 
-M0:Value / codec / expr / QueryArena 就位;表达式求值零分配由测试保障。
+M0/M1:见上文;M1 结论 = KV 布局 1 跳慢 CSR 12–40 倍。
 
-M1:CSR vs Nebula 风格 KV 布局实测(scale 20,16.7M 边):
+M2 已交付:`DECISIONS.md`(10 项开放设计决策,待复核)、Storage trait 双后端(CSR/KV)、
+comptime 列批 + NULL 位图、Q1–Q4 参照 oracle、**v1 Volcano 行式引擎**(与 oracle 全对齐):
 
-| bench(1 跳,ns/edge) | 幂律图 | 均匀图 |
+| v1 volcano(scale 20,ns/row) | 幂律图 | 均匀图 |
 |---|---:|---:|
-| CSR(哈希定位 + 8B/边扫描) | 4.7 | 16.5 |
-| KV(二分定位 + 32B/边扫描) | 57.8 | 158.4 |
+| Q1 扫顶点+过滤 | 91.9 | 71.8 |
+| Q2 1跳+过滤+聚合 | 181.9 | 138.9 |
+| Q3 2跳+dedup | 171.7 | 297.2 |
+| Q4 3跳+计数 | 48.4 | 57.3 |
 
-**KV 布局慢 12–40 倍**;2 跳差距放大到 17 倍(均匀图)。完整数据与五条结论见 ROADMAP.md 的 M1 小节。遗留(需 WSL2):RocksDB C API 对照、LDBC SNB 数据集、perf-stat cache-miss 计数。
+行式基线 42–297 ns/row = M2.2 向量化的对照起点(目标 ≥5×)。
+调试方法论:三方对照(实现/实现/朴素真值)+ 失配即 panic,已抓获两条真实 bug
+(ref 的 use-after-realloc、volcano 的静默 OOM 截断),详见 ROADMAP M2.1。
 
-下一步:**M2 执行引擎**(Volcano → 向量化 → morsel 并行)。
+下一步:**M2.2 向量化执行**(Expand 两阶段物化、@Vector 过滤、表达式列化)。
