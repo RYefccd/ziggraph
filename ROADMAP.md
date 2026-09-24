@@ -79,6 +79,34 @@ Zig 版本钉住:**0.16.0**。升级 Zig 是独立的任务,不与里程碑混�
 
 **对照 Nebula**:`src/common/utils/NebulaKeyUtils.h:13`、`src/codec/RowWriterV2.h:25`、`src/kvstore/RocksEngine.h`、`src/kvstore/RocksEngineConfig.cpp`
 
+### M1 延伸:CSR + KV 结合布局的业界实践(2026-09-24 补充)
+
+M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是图存储研究的主线问题。四类混合实践:
+
+| 模式 | 代表 | 做法 |
+|---|---|---|
+| ① LSM 写路径 + CSR 读路径 | LSMGraph(arXiv 2411.11971)、BACH、VCSR | 写进 LSM;compaction 时按源点聚簇成 CSR 段。BACH/VCSR 在不同层用不同布局(L0 邻接表式 → 底层 CSR 式),读时逐层合并 |
+| ② KV 真相层 + 内存邻接缓存 | ByteGraph(VLDB 2022,TikTok) | 持久层 = 排序 KV 边表(RocksDB 类);BGS 缓存层热顶点全内存、按源点聚簇,miss 才回盘。适合重偏斜访问 |
+| ③ KV 自身整理成 CSR 形态 | NebulaGraph 本尊、FlashGraph | key 前缀 (type,part,src) + SST 有序 ⇒ 同源点边物理连续,配 prefix bloom——"外存版按源点聚集"(M1 的 SortedKv 即其内存近似)。FlashGraph 半外存:内存顶点索引 + SSD CSR 段 |
+| ④ 多级 CSR + delta(不用 KV) | LLAMA、GraphOne、Stinger | 新边进 delta/日志,后台物化成新的不可变 CSR 层,读时多层合并 |
+
+**Kuzu——与 ziggraph 路线最同构的参照,M2/M5 精读**:节点表纯列存;关系表 = 双向 CSR 邻接索引(作 join index)+ 每边属性列;写 = WAL + 内存 delta,checkpoint 时压实成磁盘列式/CSR 文件。嵌入式、单机、列存+向量化,也是我们的基准对照系。
+
+**对 M5 的直接含义**(持久化蓝图):
+
+```
+写: INSERT EDGE → WAL 顺序 append(日志/KV 路径)
+内存: CSR 主干(不可变)+ delta 区(每顶点溢出边链表/小哈希)
+读: neighbors(i) = CSR 连续段 ++ delta 段,两段合并
+后台: delta 超阈值 → 按顶点段化重整出新的 CSR segment(类 LLAMA 分层)
+```
+
+预告三个坑:hub 顶点的 delta 膨胀(幂律图上 delta 集中在少数超级节点)、重整期间的读放大、只有出边方向——双向需两份 CSR。
+
+**对 M2 的建议**:把存储抽象成 trait(`Csr` / `SortedKv` / 将来的 `Csr+Delta` 三后端),Q1–Q4 基准在同一执行引擎下跑三后端——这正是 LSMGraph/BACH 的评估方法,搭出"布局 × 执行模型"的交叉实验矩阵。
+
+参考:[LSMGraph (arXiv 2024)](https://arxiv.org/abs/2411.11971) · [BACH (ACM)](https://dl.acm.org) · [VCSR](https://www.semanticscholar.org) · [ByteGraph (VLDB 2022)](https://vldb.org) · [Kuzu (CIDR)](https://cidrdb.org) / [kuzudb/kuzu](https://github.com/kuzudb/kuzu) · [KV 之上的高性能图存储 (2024)](https://www.sciopen.com) · [RailwayDB (Yale)](https://www.cs.yale.edu)
+
 ## M2:执行引擎——路线核心(5–6 周)
 
 三个递进版本,每一步都跑同一组基准:
@@ -124,6 +152,8 @@ Zig 版本钉住:**0.16.0**。升级 Zig 是独立的任务,不与里程碑混�
 **对照 Nebula**:`src/graph/executor/algo/`(ShortestPath/AllPaths/Subgraph——注意早停与内存控制)
 
 ## M5:持久化与 WAL(2–3 周)
+
+> 设计蓝图(写 WAL + CSR 主干 + delta 区 + 后台重整)见上文《M1 延伸:CSR + KV 结合布局》小节;Kuzu 是最同构的参照实现。
 
 - WAL + group commit + 可配 fsync 策略:三档写吞吐对比(每事务/每批/不 fsync)
 - 快照 = 全量 dump CSR,mmap 加载(`std.posix.mmap`)
