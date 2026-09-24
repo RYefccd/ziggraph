@@ -122,6 +122,26 @@ pub fn build(b: *std.Build) void {
         .root_module = mod,
     });
 
+    // M1 基准程序:zig build bench -Doptimize=ReleaseFast -- [--scale 20 ...]
+    const bench_exe = b.addExecutable(.{
+        .name = "ziggraph-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ziggraph", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run storage layout benchmarks");
+    const bench_cmd = b.addRunArtifact(bench_exe);
+    bench_step.dependOn(&bench_cmd.step);
+    if (b.args) |args| {
+        bench_cmd.addArgs(args);
+    }
+
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
 

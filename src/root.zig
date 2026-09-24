@@ -1,6 +1,7 @@
 //! ziggraph 模块根:学习型高性能图查询引擎(路线图见 ../ROADMAP.md)
 //!
 //! M0:Value / codec / expr / query(arena)
+//! M1:datagen / graph(CSR)/ kvstore(Nebula key 布局对照)/ rowcodec(comptime)
 
 const std = @import("std");
 
@@ -8,6 +9,11 @@ pub const value = @import("value.zig");
 pub const codec = @import("codec.zig");
 pub const expr = @import("expr.zig");
 pub const query = @import("query.zig");
+pub const datagen = @import("datagen.zig");
+pub const graph = @import("graph.zig");
+pub const kvstore = @import("kvstore.zig");
+pub const rowcodec = @import("rowcodec.zig");
+pub const bench = @import("bench.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -15,4 +21,9 @@ test {
     _ = codec;
     _ = expr;
     _ = query;
+    _ = datagen;
+    _ = graph;
+    _ = kvstore;
+    _ = rowcodec;
+    _ = bench;
 }

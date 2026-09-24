@@ -16,8 +16,8 @@
 | 阶段 | 主题 | 状态 |
 |---|---|---|
 | M0 | Zig 基础 + Value/内存模型 | ✅ 2026-09-24 |
-| M1 | 图存储布局(CSR vs KV)+ 行编解码 | ⬜ |
-| M2 | 执行引擎(迭代器→向量化→morsel) | ⬜ |
+| M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
+| M2 | 执行引擎(迭代器→向量化→morsel) | ⬜ 下一步 |
 | M3 | 解析器 + 计划生成 + RBO | ⬜ |
 | M4 | 图算法物理算子 | ⬜ |
 | M5 | WAL 持久化 | ⬜ |
@@ -42,20 +42,40 @@ Zig 版本钉住:**0.16.0**。升级 Zig 是独立的任务,不与里程碑混�
 
 **学到了什么**:arena 替代 Nebula 的 ObjectPool + graph/gc/ 后台回收线程;eval 零分配是 M2 向量化执行(算子内不再碰分配器)的前置纪律。
 
-## M1:存储布局——第一个性能认知(3–4 周)
+## M1:存储布局——第一个性能认知(3–4 周)✅ 2026-09-24
 
 图查询性能的第一决定因素是物理布局,先亲手建立这个认知。
 
 **做什么**:
-- **v1 内存 CSR**:邻接表 `src → 连续 [edge…]`(offset 双数组),VID→offset 开放寻址哈希
-- **v2 RocksDB KV 路径**:C API 绑定,照 Nebula 的 key 布局 `type(1)+part(3)+src+edgeType+rank+dst`,出边挂源点前缀,prefix bloom
-- **行编解码**:comptime 按 schema 生成(定长偏移 + NULL 位图),对标 `RowWriterV2`
+- **v1 内存 CSR**:邻接表 `src → 连续 [edge…]`(offset 双数组),VID→offset 开放寻址哈希 → `src/graph.zig`
+- **v2 KV 路径**:照 Nebula 的 key 布局 `type(1)+part(3)+src+edgeType+rank+dst`(32B/边)的排序 KV 对照实现 → `src/kvstore.zig`。RocksDB C API 绑定延后(Windows 无现成包;排序 KV 已能量化"纯布局因素",RocksDB 的 block cache/bloom 影响在 WSL2 补测)
+- **行编解码**:comptime 按 schema 生成(定长偏移 + NULL 位图 + 变长区,字符串零拷贝)→ `src/rowcodec.zig`
 
 **验收清单**:
-- [ ] LDBC SNB(真实偏斜)+ graph500 Kronecker(幂律)各造 1–2 千万边
-- [ ] 1 跳展开:ns/边、`perf stat` cache-misses/边、L3 命中率——量化 CSR vs KV 差距及其来源
-- [ ] RocksDB block cache 大小 × 2 跳延迟曲线
-- [ ] `@prefetch` 预取下一跳 offset 的收益测量
+- [x] Kronecker(幂律)+ 均匀图生成器(`src/datagen.zig`,graph500 风格 R-MAT);LDBC SNB 数据集留 WSL2
+- [x] 1 跳展开 ns/边量化 CSR vs KV(scale 20,16.7M 边,见下)
+- [ ] `perf stat` cache-misses/边(需 WSL2/Linux 的硬件计数器)
+- [ ] RocksDB block cache 大小 × 2 跳延迟曲线(需 RocksDB 绑定)
+- [x] `@prefetch` 预取收益测量
+
+**实测结果**(2026-09-24,Zig 0.16 ReleaseFast,scale 20:n=1M、m=16.7M、avg_deg=16,4096 随机起点;`zig build bench -Doptimize=ReleaseFast` 复现):
+
+| bench | 幂律图 ns/edge | 均匀图 ns/edge |
+|---|---:|---:|
+| CSR 1-hop(vid→idx 哈希 + 8B/边连续扫描) | 4.7 | 16.5 |
+| CSR 1-hop(稠密索引直达) | 1.3 | 4.1 |
+| KV 1-hop(12B 前缀二分 + 32B/边扫描,Nebula 布局) | 57.8 | 158.4 |
+| CSR 2-hop | 1.0 | 9.5 |
+| CSR 2-hop + @prefetch offsets | 0.98 | 8.5(~10% 收益) |
+| KV 2-hop(每跳二分) | 1.5 | 162.8 |
+| comptime RowCodec encode+decode | 12.5 ns/row(80 M row/s) | 同左 |
+
+**结论(M1 的核心认知)**:
+1. **1 跳:KV 布局慢 12–40 倍**。差距构成 = 一次二分定位(~24 次随机访存)vs 一次直接寻址,加上每边 32B vs 8B 的 cache line 消耗(4 倍)。这就是 Nebula 把 GetNeighbors 下推到 storaged、并且依赖 OS page cache 的原因
+2. **偏斜度决定代价结构**:幂律图上 hub 的边连续且缓存友好,摊薄了 KV 的定位成本(58 vs 均匀图 158);均匀图的随机访问让每次二分都是冷 miss
+3. **2 跳是布局差距的放大器**:均匀图 CSR 9.5 vs KV 163 ns/边(17 倍)——每条 hop1 边都要重新定位一次
+4. **软件预取只在"随机下一跳"场景有小收益**(~10%,均匀图 2 跳);hub 顺序扫描由硬件预取器包办,软件预取无增益
+5. 意外收获:均匀图 CSR 构建反而慢于幂律图(433 vs 137 ns/边)——散射阶段随机写 + 顶点全量触达;真实偏斜数据对构建反而友好
 
 **对照 Nebula**:`src/common/utils/NebulaKeyUtils.h:13`、`src/codec/RowWriterV2.h:25`、`src/kvstore/RocksEngine.h`、`src/kvstore/RocksEngineConfig.cpp`
 
