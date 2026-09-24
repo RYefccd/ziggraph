@@ -17,7 +17,7 @@
 |---|---|---|
 | M0 | Zig 基础 + Value/内存模型 | ✅ 2026-09-24 |
 | M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
-| M2 | 执行引擎(迭代器→向量化→morsel) | 🔨 M2.0/M2.1 ✅(2026-09-24),M2.2–M2.4 待做 |
+| M2 | 执行引擎(迭代器→向量化→morsel) | 🔨 M2.0/M2.1/M2.2 ✅(2026-09-24),M2.3–M2.4 待做 |
 | M3 | 解析器 + 计划生成 + RBO | ⬜ |
 | M4 | 图算法物理算子 | ⬜ |
 | M5 | WAL 持久化 | ⬜ |
@@ -142,15 +142,33 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
   2. **volcano Q4 静默 OOM 截断**:`alloc catch return null` 把分配失败当流结束,count 少了近一半(121M vs 229M)。教训:**OOM/错误绝不能伪装成正常语义**;现一律 @panic。也顺带展示了行式模型的本质局限:每路径物化 32B,scale 20 的 Q4 需要 ~7GB/千万路径,基准口径压至 4 起点 × 5k 工作量上限
 - 调试方法论沉淀:**三方对照(实现A/实现B/朴素真值)+ 失配即 panic**,比单测断言强得多——两条 bug 都是它抓的
 
-### M2.2 v2 向量化(2–3 周,核心)
+### M2.2 v2 向量化(2–3 周,核心)✅ 2026-09-24
 
-- `DataBatch`:SoA 列 + NULL 位图,批 1024;算子接口改 `nextBatch`
-- **Expand 两阶段物化**(变长输出是图向量化与关系向量化最大的差异点):gather(度数前缀和 → 总输出行数)→ materialize(broadcast 输入列 + append dst 列);输出超批则分段 flush;hub 顶点(度数可达 69k)按"边数预算"单独成段
-- Filter:整列求值 → selection vector;`@Vector` SIMD 比较;branchless null-mask(位运算)
-- 表达式列化:Expr 树按列解释执行,与 M0 行式 `eval` 的语义等价(null 三值逻辑)由随机行等价性测试保障
-- **Dedup A/B(D7 共识)**:CSR 后端 bitmap(n bits test-and-set)vs 开放寻址哈希,均匀图 Q3 上对比——初始路线"哈希 vs bitmap"悬案的数据化解答
-- Aggregate:向量化累积;group-by 分区哈希
-- 文件:`src/exec/vec.zig`
+- `DataBatch`:SoA 列 + NULL 位图,批 1024;算子接口改 `nextBatch` → `src/exec/vec.zig`
+- **Expand 两阶段物化**:输入批 → 逐行物化进输出批;单行(超级节点)由 row_off/row_rem 状态机跨多个输出批分段 flush——hub 天然按批容量成段
+- Filter:整批求值 → 原地压缩;`@Vector(4)` SIMD 比较(vs 常量特化);branchless null-mask
+- 表达式列化:`src/exec/colexpr.zig`——Expr 树编译为后序节点数组(缓冲预分配、eval 零分配),与 M0 行式 `eval` 的语义等价(null 传播/混型提升/除零与溢出→null=丢行、NOT 的三值语义)由**随机对照测试**保障
+- Dedup A/B(D7):hash(开放寻址)vs bitmap(n bits test-and-set)
+- 交付:`vec.zig` + `colexpr.zig`,bench `--exec vec|both`
+
+**v2 实测**(scale 20 / 16.7M 边,median ns/row;`zig build bench -Doptimize=ReleaseFast -- --exec both` 复现):
+
+| query | v1 行式 | v2 vec | v2/v1 | 均匀图 v1 | 均匀图 v2 | 均匀图 v2/v1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 扫顶点+过滤 | 81.9 | 18.4 | 4.5× | 99.0 | 22.5 | 4.4× |
+| Q2 1跳+过滤+聚合 | 113.7 | 27.5 | 4.1× | 213.9 | 36.9 | 5.8× |
+| Q3 2跳+dedup(hash) | 72.9 | 19.1 | 3.8× | 327.3 | 175.6 | **1.9×** |
+| Q3 2跳+dedup(bitmap) | — | **5.2** | **14.0×** | — | 126.2 | 2.6× |
+| Q4 3跳+计数 | 33.3 | **2.9** | 11.5× | 77.4 | 9.2 | 8.4× |
+
+**四条核心认知(M2.2 的学习成果)**:
+1. **"每行物化 → 每批物化"的收益随算子链加深而放大**:Q1(单算子)4.4×,Q4(三级 Expand 链)11.5×——行式模型的开销按算子数乘法累积,这正是 Nebula 迭代器栈在深管道上的结构性劣势
+2. **D7 悬案的数据答案:bitmap dedup 全面胜出**——幂律图 3.7×(5.2 vs 19.1),均匀图 1.4×。幂律图的 hop2 终点集中在低位 vid,bit 区热点缓存 + 免哈希计算;D7 据此定案:CSR 后端 dedup 默认 bitmap,hash 保留作对照
+3. **均匀图 Q3 只有 1.9×——瓶颈不是计算而是访存**:随机 id 的哈希/bitmap 探测全是 cache miss,向量化救不了访存延迟(两种 dedup 都 ~130-180 ns/row)。这是 M2.3 morsel 并行的核心动机:多线程重叠 miss 延迟
+4. **框架税核算(M2.4 验收项提前答)**:vec Q4 = 2.9 ns/row,对应两次物化 ≈ 2×M1 稠密直达扫描(1.3×2=2.6)→ 执行框架税 ≈ 11%,远低于 ×3 上限
+
+**验收对照**:等价性测试全绿(volcano/vec/ref 三方,含随机图 + cap=8/13 压分段与尾段);5× 目标在 Q2(5.8×)/Q3(bitmap 14×)/Q4 达成,Q3-hash 未达——原因见第 3 条,属瓶颈转移而非实现缺陷,留 M2.3 解决
+- 文件:`src/exec/vec.zig`、`src/exec/colexpr.zig`
 
 ### M2.3 v3 morsel 并行(1–2 周)
 

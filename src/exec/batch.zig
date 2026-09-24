@@ -80,12 +80,13 @@ pub const Bitmap = struct {
         for (dst, x) |*d, p| d.* = ~p;
     }
 
-    /// 前 upto 位中 1 的个数(支持非整字截断)
+    /// 前 upto 位(钳位到位图长度)中 1 的个数
     pub fn countTrue(w: []const u64, upto: usize) usize {
+        const total_bits = @min(upto, w.len * 64);
+        const full = total_bits >> 6;
         var total: usize = 0;
-        const full = upto >> 6;
         for (w[0..full]) |x| total += @popCount(x);
-        const rem = upto & 63;
+        const rem = total_bits & 63;
         if (rem > 0) {
             const mask = (@as(u64, 1) << @intCast(rem)) - 1;
             total += @popCount(w[full] & mask);

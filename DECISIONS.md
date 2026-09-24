@@ -12,7 +12,7 @@
 | D4 | KV 后端的属性存储:value 平行列 vs 破坏 M1 基线 | M2.0 | 🕐 等 M2.4 |
 | D5 | Expand 的消费接口:统一物化进调用方缓冲 vs 双表示视图 | M2.0 | 🕐 等 M2.4 |
 | D6 | morsel 切分:按边数预算 vs 固定顶点数 | M2.3 | ✅ 边数预算+原子游标 |
-| D7 | dedup/group-by 哈希:自写开放寻址 vs 更复杂方案 | M2.1+ | 🕐 +bitmap A/B 入 M2.2 |
+| D7 | dedup/group-by 哈希:自写开放寻址 vs 更复杂方案 | M2.1+ | ✅ bitmap 定案(A/B 数据) |
 | D8 | 聚合并行合并:per-thread partial vs 共享 striped hash | M2.3 | ✅ 简化:仅 partial(用户拍板) |
 | D9 | batch size:1024 常量 vs 可配 + 敏感性实验 | M2.2 | 🕐 等 M2.4 |
 | D10 | Q3/Q4 语义钉死(全局 distinct / 路径数;截断顺序约定) | M2.0 | ✅ 语义维持 |
@@ -52,10 +52,11 @@ comptime 的练习不缺:M2.2 的表达式列化与 `@Vector` 特化是主场。
 
 按**累计边数预算**切分(如 64K 边/morsel)+ 原子游标抢任务。幂律图下固定顶点数会让多数 morsel 空转、单线程被 hub 卡死(GAPBS 结论);无竞争方案。工作偷取(work stealing)仅在扩展曲线显示残余不均时再考虑。
 
-## D7:dedup/group-by 的哈希结构 🕐(+bitmap A/B 入 M2.2)
+## D7:dedup/group-by 的哈希结构 ✅(2026-09-24 A/B 实验定案)
 
-**当前默认**:复用/推广 `VidIndex` 的开放寻址(u64 键),自写、零依赖。
-**新增实验单元(2026-09-24 讨论共识)**:CSR 后端做 **bitmap dedup A/B**——稠密 u32 域,n bits test-and-set,一次位探测代替一次哈希探测;在均匀图 Q3(v1 = 297 ns/row,哈希 dedup 是主要嫌疑)上对比。这是初始 ROADMAP"哈希 vs bitmap"悬案的数据化解答。不替换默认,先测再说。
+**定案**:CSR 后端 dedup **默认 bitmap**(n bits test-and-set),hash(开放寻址)保留作对照。
+**实验数据**(scale 20,ns/row):幂律图 bitmap 5.2 vs hash 19.1(3.7×);均匀图 126 vs 176(1.4×)。
+幂律图 hop2 终点集中在低位 vid → 位图区热点缓存 + 免哈希计算。均匀图下两者都受 cache miss 支配,差距缩小——结论:稠密 id 域首选位图;稀疏域(KV 后端 vid)仍需哈希。
 
 ## D8:聚合并行合并 ✅(2026-09-24 用户拍板:简化)
 
