@@ -17,7 +17,7 @@
 |---|---|---|
 | M0 | Zig 基础 + Value/内存模型 | ✅ 2026-09-24 |
 | M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
-| M2 | 执行引擎(迭代器→向量化→morsel) | 🔨 M2.0/M2.1/M2.2 ✅(2026-09-24),M2.3–M2.4 待做 |
+| M2 | 执行引擎(迭代器→向量化→morsel) | 🔨 M2.0/M2.1/M2.2 ✅;M2.3/M2.4 📐 已细化待执行 |
 | M3 | 解析器 + 计划生成 + RBO | ⬜ |
 | M4 | 图算法物理算子 | ⬜ |
 | M5 | WAL 持久化 | ⬜ |
@@ -170,18 +170,51 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 **验收对照**:等价性测试全绿(volcano/vec/ref 三方,含随机图 + cap=8/13 压分段与尾段);5× 目标在 Q2(5.8×)/Q3(bitmap 14×)/Q4 达成,Q3-hash 未达——原因见第 3 条,属瓶颈转移而非实现缺陷,留 M2.3 解决
 - 文件:`src/exec/vec.zig`、`src/exec/colexpr.zig`
 
-### M2.3 v3 morsel 并行(1–2 周)
+### M2.3 v3 morsel 并行(1–2 周)📐 已细化,待执行
 
-- 自写 worker pool:N 个 spawn 线程 + 全局原子游标抢 morsel(morsel = 顶点区间,按累计边数切分防 hub 倾斜,D6 ✅)
-- Aggregate/Dedup:per-thread partial → merge(D8 ✅ 简化:不做 striped 共享哈希)
-- 基准:1/2/4/8 线程吞吐扩展曲线 + 拐点归因(内存带宽?原子争用?)
-- 文件:`src/exec/parallel.zig`
+> API 前置确认(2026-09-25):0.16 有 `std.Thread.spawn/join/getCpuCount` 与 `std.atomic.Value`(load/store/fetchAdd/cmpxchg)、`std.atomic.Mutex`、`std.atomic.cacheLineForCpu`;**无 Pool/WaitGroup**——调度自写,这正是学习点。
 
-### M2.4 基准固化与报告
+**M2.3.0 worker pool 骨架(2–3 天,~150 行)** `src/exec/parallel.zig`
+- N 个 `std.Thread.spawn` 常驻 worker;任务 = 顶点 morsel,`atomic.Value(u32)` 全局游标 fetchAdd 抢占(D6)
+- 完成同步:`atomic.Value` 剩余计数 + 自旋(few pause)→ `std.atomic.Mutex` 兜底;**禁用条件变量**习作——先自旋出数据再决定要不要 futex
+- 伪共享防护:per-thread 状态(局部计数/partial 聚合器/arena 游标)各自 padding 到 `cacheLineForCpu`;bench 里开/关 padding 对照,量化伪共享税
 
-- 矩阵:Q1–Q4 × {volcano, vec, vec+par} × {Csr}(可选 + SortedKv 交叉)
-- **框架税核算**:vec Expand 的 ns/edge 对比 M1"稠密直达"扫描(1–4 ns/边)——差距就是执行框架引入的开销
-- 结果写入本节(同 M1 格式);bench 增加 `--exec volcano|vec|par` 参数
+**M2.3.1 morsel 表(半天)**
+- 查询期冷数据:按累计边数预算(64K 边)切顶点区间 → `morsels: []struct{vlo,vhi}`,幂律图上 hub 单独成段
+- 与 M2.2 的 hub 分段物化状态机衔接:morsel 是"行 → 批"的再上游
+
+**M2.3.2 Q1/Q2/Q4 并行化(2–3 天)**
+- **per-thread QueryArena**(关键纪律:arena 非线程安全,绝不共享);每 worker 独立 DataBatch/scratch——M2.1 的 realloc 教训在并行下的推广:**跨线程共享可变 scratch = 必炸**
+- Q1:顶点 morsel 分片,每线程局部 count → 合并(D8 partial)
+- Q2/Q4:frontier 数据并行——morsel 内展开进线程局部输出缓冲,Q4 直接局部计路径数
+- Filter/colexpr 无状态,天然并行;Expand 需要每线程一份(状态机实例化 per-thread)
+
+**M2.3.3 Q3 并行 dedup(1–2 天,含 bitmap 副产品实验)**
+- 方案 A(D8 定案):per-thread bitmap/hash partial → 合并。**bitmap 合并 = 按字 OR,无锁**——hash 合并需逐键聚合,对比实验本身就是一个学习单元
+- 方案 B(对照):共享 bitmap 原子 OR(fetchOr)——测原子争用代价
+- 预期:方案 A 赢;数据回答"合并阶段成本 vs 争用成本"
+
+**M2.3.4 扩展曲线与归因(1 天)**
+- 矩阵:Q1–Q4 × {1,2,4,8} 线程 × 两类图;画吞吐/加速比曲线
+- 归因清单:内存带宽饱和?(Q4 在 M2.2 已是 347 Mrow/s,大概率撞带宽)原子争用?(游标/共享 bitmap)伪共享?(对照 padding 开关)负载不均?(morsel 完成时间方差,记录 per-thread 完成时间戳)
+- 验收:均匀图 Q3(v2 = 175 ns/row,访存瓶颈)并行后应显著改善——**这是 M2.3 的核心假设检验**
+
+**陷阱清单(执行前读一遍)**
+1. 共享 arena / 共享可变 scratch = UB(M2.1 教训的并行版)
+2. per-thread 状态必须防伪共享(padding)
+3. 线程数 > 物理核时自旋等待会反噬;cap 到物理核
+4. Windows 无 perf;归因靠计时差分 + 开关对照(伪共享/原子/批大小)
+5. 种子集固定:并行版本的 Q1–Q4 结果必须与 v2 串行**完全一致**(等价性测试扩展到并行)
+
+### M2.4 基准矩阵与收口(3–5 天)📐 已细化,待执行
+
+- **总矩阵**:Q1–Q4 × {v1, v2, v2+par} × 两类图 × {1,2,4,8} 线程,一表收口写入 ROADMAP
+- **D9 实验**:batch size 256/1024/4096 敏感性(一次 bench --batch 参数)
+- **D4/D5/D9/D11 定案复核**:
+  - D11(KV 顶点域):若做 Q1 跨后端对比 → 给 KvStorage 加 vertex key 空间(推荐 (a));否则改 Q1 口径。执行时定
+  - D5(expandView):看 CSR-only 框架税是否显著(当前 ≈11%,大概率不动)
+- **外部对照(可选,需 WSL2/docker)**:同机 Nebula / Kuzu 同构查询;没有则明确标注待办,不阻塞收口
+- ROADMAP/README 收口;DECISIONS 下轮过审
 
 ### 验收清单
 
