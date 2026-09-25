@@ -10,6 +10,7 @@ pub const ref = @import("ref.zig");
 pub const volcano = @import("volcano.zig");
 pub const vec = @import("vec.zig");
 pub const colexpr = @import("colexpr.zig");
+pub const parallel = @import("parallel.zig");
 
 test {
     // 显式引用子模块,确保它们的 test 块被发现(Zig 测试发现不随命名空间传递)
@@ -18,6 +19,7 @@ test {
     _ = volcano;
     _ = vec;
     _ = colexpr;
+    _ = parallel;
 }
 
 const std = @import("std");

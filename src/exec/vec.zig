@@ -67,17 +67,21 @@ pub fn scanAgeOp(a: std.mem.Allocator, st: Storage) !Operator {
     return .{ .ctx = impl, .nextFn = ScanAgeOp.next };
 }
 
-const SeedsOp = struct {
+pub const SeedsOp = struct {
     st: Storage,
     seeds: []const u32,
+    /// 发射区间 [lo, hi)(parallel 复用管线时改写;默认全区间)
+    lo: usize = 0,
+    hi: usize = 0,
     cur: usize = 0,
 
     fn next(ctx: *anyopaque, out: *DataBatch) usize {
         const self: *SeedsOp = @ptrCast(@alignCast(ctx));
+        if (self.hi == 0) self.hi = self.seeds.len; // 惰性默认全区间
         var k: usize = 0;
         const ids = out.cols[0].u32s;
         while (k < out.capacity) {
-            if (self.cur >= self.seeds.len) break;
+            if (self.cur >= self.hi) break;
             const vid = self.seeds[self.cur];
             self.cur += 1;
             if (self.st.indexOfVid(vid)) |id| {
@@ -94,7 +98,7 @@ const SeedsOp = struct {
 
 pub fn seedsOp(a: std.mem.Allocator, st: Storage, seeds: []const u32) !Operator {
     const impl = try a.create(SeedsOp);
-    impl.* = .{ .st = st, .seeds = seeds };
+    impl.* = .{ .st = st, .seeds = seeds, .hi = seeds.len };
     return .{ .ctx = impl, .nextFn = SeedsOp.next };
 }
 
@@ -102,7 +106,7 @@ pub fn seedsOp(a: std.mem.Allocator, st: Storage, seeds: []const u32) !Operator 
 // Expand:两阶段物化 + 分段 flush(核心算子)
 // ---------------------------------------------------------------------------
 
-const ExpandOp = struct {
+pub const ExpandOp = struct {
     child: Operator,
     st: Storage,
     a: std.mem.Allocator,
@@ -116,6 +120,15 @@ const ExpandOp = struct {
     row_off: usize = 0,
     row_rem: usize = 0,
     done: bool = false,
+
+    /// 任务间复用管线时重置流状态(parallel 调用;缓冲保留,M2.3)
+    pub fn resetTask(self: *ExpandOp) void {
+        self.in_len = 0;
+        self.in_cur = 0;
+        self.row_off = 0;
+        self.row_rem = 0;
+        self.done = false;
+    }
 
     fn pullChild(self: *ExpandOp) void {
         const n = self.child.nextBatch(self.in_batch);
@@ -262,6 +275,11 @@ pub const BitmapSet = struct {
         const existed = (self.bits[w] & mask) != 0;
         self.bits[w] |= mask;
         return existed;
+    }
+
+    /// 原子变体(Q3 并行的争用对照;M2.3)
+    pub inline fn setAtomic(self: *BitmapSet, k: u32) void {
+        _ = @atomicRmw(u64, &self.bits[k >> 6], .Or, @as(u64, 1) << @intCast(k & 63), .acq_rel);
     }
 };
 

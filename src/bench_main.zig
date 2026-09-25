@@ -23,7 +23,9 @@ const Config = struct {
     two_hop_srcs: usize = 1024,
     rounds: usize = 5,
     kind: enum { kronecker, uniform, both } = .kronecker,
-    exec: enum { none, volcano, vec, both } = .none,
+    exec: enum { none, volcano, vec, both, par } = .none,
+    /// par 模式线程数(0 = 物理核)
+    threads: usize = 0,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -91,9 +93,14 @@ fn parseArgs(args: []const []const u8) ?Config {
                 cfg.exec = .vec;
             } else if (eql(args[i], "both")) {
                 cfg.exec = .both;
+            } else if (eql(args[i], "par")) {
+                cfg.exec = .par;
             } else if (eql(args[i], "none")) {
                 cfg.exec = .none;
             } else return null;
+        } else if (eql(a, "--threads") and i + 1 < args.len) {
+            i += 1;
+            cfg.threads = std.fmt.parseInt(usize, args[i], 10) catch return null;
         } else if (eql(a, "--help")) {
             return null;
         } else return null;
@@ -414,6 +421,9 @@ fn runExecBench(w: anytype, io: Io, cfg: Config, csr: *const Graph.Csr, raw: []c
     if (cfg.exec == .vec or cfg.exec == .both) {
         try runVecBench(w, io, cfg, st, q2_seeds, q3_seeds, q4_seeds, expect, &qa, v1med, u_q1, u_q2, u_q3, u_q4, kind);
     }
+    if (cfg.exec == .par) {
+        try runParBench(w, io, cfg, st, csr, aux, q2_seeds, q3_seeds, expect, u_q1, u_q2, u_q3, kind);
+    }
 
     try w.print("results: Q1={d} Q2={d}/{d:.3} Q3={d} Q4={d}  (all engines == ref)\n", .{ expect.q1_count, expect.q2_count, expect.q2_sum, expect.q3_distinct, expect.q4_paths });
 }
@@ -506,6 +516,132 @@ fn runVolcanoBench(
     v1med[1] = nsPerUnit(t2, u_q2);
     v1med[2] = nsPerUnit(t3, u_q3);
     v1med[3] = nsPerUnit(t4, u_q4);
+}
+
+/// M2.3:并行基准 —— 各线程数跑 parallel.q1–q4(与 ref 硬对齐),Q4 用大口径。
+/// 输出 ns/row 与相对 1 线程的加速比;Q3 额外测 atomic 合并对照(最大线程数时)
+fn runParBench(
+    w: anytype,
+    io: Io,
+    cfg: Config,
+    st: zg.exec.Storage,
+    csr: *const Graph.Csr,
+    aux: std.mem.Allocator,
+    q2_seeds: []const u32,
+    q3_seeds: []const u32,
+    expect: zg.exec.ref.Result,
+    u_q1: u64,
+    u_q2: u64,
+    u_q3: u64,
+    kind: []const u8,
+) !void {
+    const galloc = std.heap.smp_allocator;
+    const ncpu = std.Thread.getCpuCount() catch 4;
+
+    // Q4 大口径种子(32 个 × 200K 工作量上限;并行/vec 只计数,无 OOM 风险)
+    var r4 = zg.datagen.Splitmix64.init(cfg.seed +% 11);
+    const idx4p = try selectTwoHopSrcs(aux, csr, 200_000, 32, &r4);
+    const q4p_seeds = try aux.alloc(u32, idx4p.len);
+    for (idx4p, q4p_seeds) |i, *s| s.* = @intCast(csr.vids[i]);
+
+    // Q4 的期望值(大口径,oracle 重算;其余用同 expect)
+    var ar = std.heap.ArenaAllocator.init(galloc);
+    defer ar.deinit();
+    const expect_par = try zg.exec.ref.runAll(ar.allocator(), st, .{
+        .q2_seeds = q4p_seeds,
+        .q3_seeds = q4p_seeds,
+        .q4_seeds = q4p_seeds,
+    });
+    const u_q4p = expect_par.q4_paths;
+
+    try w.print("\n[exec {s}] v3 morsel 并行(每步与 ref 硬对齐,失配即 panic;ncpu={d})\n", .{ kind, ncpu });
+    try zg.bench.printHeader(w, "row");
+
+    var base_ns = [4]f64{ 0, 0, 0, 0 };
+
+    var thread_set: [4]usize = .{ 1, 2, 4, @min(8, ncpu) };
+    var thread_count: usize = 4;
+    if (cfg.threads > 0) {
+        thread_set[0] = cfg.threads;
+        thread_count = 1;
+    }
+
+    for (thread_set[0..thread_count]) |nt| {
+        // Pool + Executor(常驻管线)每线程数构建一次;measure 只跑查询
+        const pool = try zg.exec.parallel.Pool.init(galloc, nt);
+        defer pool.deinit();
+        const ex = try zg.exec.parallel.Executor.init(pool, st, galloc, q2_seeds, q3_seeds, q4p_seeds);
+        defer ex.deinit();
+
+        const Ctx = struct {
+            ex: *zg.exec.parallel.Executor,
+            expect: zg.exec.ref.Result,
+            expect_q4: u64,
+
+            fn stepQ1(self: *@This()) void {
+                const c = self.ex.q1(50, 64_000) catch @panic("pq1");
+                if (c != self.expect.q1_count) @panic("par Q1 与 ref 不一致");
+            }
+            fn stepQ2(self: *@This()) void {
+                const r = self.ex.q2(2_048) catch @panic("pq2");
+                if (r.count != self.expect.q2_count) @panic("par Q2 与 ref 不一致");
+            }
+            fn stepQ3(self: *@This()) void {
+                const c = self.ex.q3(.or_merge, 64_000) catch @panic("pq3");
+                if (c != self.expect.q3_distinct) @panic("par Q3(or_merge) 与 ref 不一致");
+            }
+            fn stepQ4(self: *@This()) void {
+                const c = self.ex.q4(1_000_000) catch @panic("pq4");
+                if (c != self.expect_q4) @panic("par Q4 与 ref 不一致");
+            }
+        };
+
+        var ctx = Ctx{ .ex = ex, .expect = expect, .expect_q4 = expect_par.q4_paths };
+
+        const t1 = try zg.bench.measure(io, Ctx, &ctx, Ctx.stepQ1, 5, cfg.rounds);
+        const t2 = try zg.bench.measure(io, Ctx, &ctx, Ctx.stepQ2, 10, cfg.rounds);
+        const t3 = try zg.bench.measure(io, Ctx, &ctx, Ctx.stepQ3, 10, cfg.rounds);
+        const t4 = try zg.bench.measure(io, Ctx, &ctx, Ctx.stepQ4, 3, @min(cfg.rounds, 3));
+
+        var label_buf: [32]u8 = undefined;
+        var name_buf: [48]u8 = undefined;
+        const nt_str = std.fmt.bufPrint(&label_buf, "{d}T", .{nt}) catch "nT";
+        try zg.bench.printLine(w, std.fmt.bufPrint(&name_buf, "Q1 par({s}) morsel", .{nt_str}) catch "Q1 par", t1, u_q1, "row");
+        try zg.bench.printLine(w, std.fmt.bufPrint(&name_buf, "Q2 par({s})", .{nt_str}) catch "Q2 par", t2, u_q2, "row");
+        try zg.bench.printLine(w, std.fmt.bufPrint(&name_buf, "Q3 par({s}) bitmap OR", .{nt_str}) catch "Q3 par", t3, u_q3, "row");
+        try zg.bench.printLine(w, std.fmt.bufPrint(&name_buf, "Q4 par({s}) 大口径", .{nt_str}) catch "Q4 par", t4, u_q4p, "row");
+
+        const ns1 = nsPerUnit(t1, u_q1);
+        const ns2 = nsPerUnit(t2, u_q2);
+        const ns3 = nsPerUnit(t3, u_q3);
+        const ns4 = nsPerUnit(t4, u_q4p);
+        if (nt == 1) {
+            base_ns = .{ ns1, ns2, ns3, ns4 };
+        } else if (base_ns[0] > 0) {
+            try w.print("加速比 {d}T vs 1T: Q1={d:.1}x Q2={d:.1}x Q3={d:.1}x Q4={d:.1}x\n", .{
+                nt, base_ns[0] / ns1, base_ns[1] / ns2, base_ns[2] / ns3, base_ns[3] / ns4,
+            });
+        }
+    }
+    // atomic 合并对照(最大线程数)
+    if (cfg.threads == 0) {
+        const pool = try zg.exec.parallel.Pool.init(galloc, thread_set[thread_count - 1]);
+        defer pool.deinit();
+        const ex = try zg.exec.parallel.Executor.init(pool, st, galloc, q3_seeds, q3_seeds, q3_seeds);
+        defer ex.deinit();
+        const CtxA = struct {
+            ex: *zg.exec.parallel.Executor,
+            expect: zg.exec.ref.Result,
+            fn step(self: *@This()) void {
+                const c = self.ex.q3(.atomic, 64_000) catch @panic("pq3a");
+                if (c != self.expect.q3_distinct) @panic("par Q3(atomic) 与 ref 不一致");
+            }
+        };
+        var ctxa = CtxA{ .ex = ex, .expect = expect };
+        ctxa.step();
+        const ta = try zg.bench.measure(io, CtxA, &ctxa, CtxA.step, 10, cfg.rounds);
+        try zg.bench.printLine(w, "Q3 par(共享 fetchOr 对照)", ta, u_q3, "row");
+    }
 }
 
 fn nsPerUnit(t: zg.bench.Timings, units_per_call: u64) f64 {
