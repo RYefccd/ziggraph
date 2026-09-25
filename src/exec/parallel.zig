@@ -257,10 +257,9 @@ pub const ThreadPipe = struct {
 /// 在 p 的**最终地址**上构建管线(p 必须已就位于数组槽位)。
 /// ArenaAllocator 的 allocator .ptr 指向 p 自身——先就位再 init,否则悬垂
 /// (2026-09-25 实证:返回值拷贝进数组后,算子仍持栈地址,一 realloc 即崩)
-fn buildPipeInto(p: *ThreadPipe, child: std.mem.Allocator, st: Storage, seeds: []const u32, kind: PipeKind) !void {
+fn buildPipeInto(p: *ThreadPipe, child: std.mem.Allocator, st: Storage, seeds: []const u32, kind: PipeKind, cap: usize) !void {
     p.arena = std.heap.ArenaAllocator.init(child);
     const a = p.arena.allocator();
-    const cap = batch_mod.default_batch_size;
 
     const batch = try a.create(batch_mod.DataBatch);
     batch.* = try batch_mod.DataBatch.init(a, &edge_schema, cap);
@@ -354,6 +353,7 @@ pub const Executor = struct {
         q2_seeds: []const u32,
         q3_seeds: []const u32,
         q4_seeds: []const u32,
+        cap: usize,
     ) !*Executor {
         const self = try a.create(Executor);
         errdefer a.destroy(self);
@@ -375,9 +375,9 @@ pub const Executor = struct {
         self.pipes_q2 = try a.alloc(ThreadPipe, nt);
         self.pipes_q3 = try a.alloc(ThreadPipe, nt);
         self.pipes_q4 = try a.alloc(ThreadPipe, nt);
-        for (self.pipes_q2) |*p| try buildPipeInto(p, std.heap.smp_allocator, st, q2_seeds, .q2);
-        for (self.pipes_q3) |*p| try buildPipeInto(p, std.heap.smp_allocator, st, q3_seeds, .q3);
-        for (self.pipes_q4) |*p| try buildPipeInto(p, std.heap.smp_allocator, st, q4_seeds, .q4);
+        for (self.pipes_q2) |*p| try buildPipeInto(p, std.heap.smp_allocator, st, q2_seeds, .q2, cap);
+        for (self.pipes_q3) |*p| try buildPipeInto(p, std.heap.smp_allocator, st, q3_seeds, .q3, cap);
+        for (self.pipes_q4) |*p| try buildPipeInto(p, std.heap.smp_allocator, st, q4_seeds, .q4, cap);
 
         self.partial_count = try a.alloc(Padded(u64), nt);
         self.partial_sum = try a.alloc(Padded(f64), nt);
@@ -641,7 +641,7 @@ test "parallel:Q1–Q4 与 ref 一致(多线程数 × 双 dedup 方案)" {
     for ([_]usize{ 1, 2, 4 }) |nt| {
         const pool = try Pool.init(a, nt);
         defer pool.deinit();
-        const ex = try Executor.init(pool, g.st, a, &g.seeds, &g.seeds, g.seeds[0..4]);
+        const ex = try Executor.init(pool, g.st, a, &g.seeds, &g.seeds, g.seeds[0..4], 1024);
         defer ex.deinit();
 
         try std.testing.expectEqual(expect.q1_count, try ex.q1(50, 64));

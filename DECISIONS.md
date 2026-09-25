@@ -9,14 +9,14 @@
 | D1 | "执行零分配"纪律的边界(物化缓冲怎么办) | M2 全程 | ✅ 分阶段定案 |
 | D2 | NULL 的向量化表示:`[]u64` 位图 vs `[]bool` | M2.2 | ✅ `[]u64` 位图 |
 | D3 | Storage trait:运行时 vtable vs comptime 泛型 | M2.0 | ✅ vtable(用户拍板) |
-| D4 | KV 后端的属性存储:value 平行列 vs 破坏 M1 基线 | M2.0 | 🕐 等 M2.4 |
-| D5 | Expand 的消费接口:统一物化进调用方缓冲 vs 双表示视图 | M2.0 | 🕐 等 M2.4 |
+| D4 | KV 后端的属性存储:value 平行列 vs 破坏 M1 基线 | M2.0 | ✅ 维持双实现(M2.4) |
+| D5 | Expand 的消费接口:统一物化进调用方缓冲 vs 双表示视图 | M2.0 | ✅ expandInto 维持,税≈11%(M2.4) |
 | D6 | morsel 切分:按边数预算 vs 固定顶点数 | M2.3 | ✅ 边数预算+原子游标 |
 | D7 | dedup/group-by 哈希:自写开放寻址 vs 更复杂方案 | M2.1+ | ✅ bitmap 定案(A/B 数据) |
 | D8 | 聚合并行合并:per-thread partial vs 共享 striped hash | M2.3 | ✅ 简化:仅 partial(用户拍板) |
-| D9 | batch size:1024 常量 vs 可配 + 敏感性实验 | M2.2 | 🕐 等 M2.4 |
+| D9 | batch size:1024 常量 vs 可配 + 敏感性实验 | M2.2 | ✅ 1024 定案(±15% 内,M2.4) |
 | D10 | Q3/Q4 语义钉死(全局 distinct / 路径数;截断顺序约定) | M2.0 | ✅ 语义维持 |
-| D11 | KV 后端顶点域(加 vertex key 空间?) | M2.4 | 🕐 推荐 (a) |
+| D11 | KV 后端顶点域(加 vertex key 空间?) | M2.4 | ✅ 方案 (a) 已实施(M2.4) |
 
 ---
 
@@ -37,16 +37,13 @@ M0 建立了"表达式求值零分配"纪律。M2 的 Expand 输出行数不可�
 理由:`--storage` 运行时切后端是"布局 × 执行"交叉实验的刚需;对照 Nebula 的 KVEngine 抽象;每顶点一次间接调用折算 <0.1 ns/边,可忽略。
 comptime 的练习不缺:M2.2 的表达式列化与 `@Vector` 特化是主场。可选:M2.4 拿单个算子做 comptime 特化对照,量化间接调用税。
 
-## D4:KV 后端的属性从哪来 🕐(等 M2.4)
+## D4:KV 后端的属性从哪来 ✅(2026-09-25 M2.4 定案:维持双实现)
 
-真实 Nebula 把边属性放在 KV 的 value 里。M1 的 `SortedEdgeKv` 是纯 32B key(无 value)。
-**当前默认**:新增 `SortedEdgeKvWeighted`(key 40B = 32B key + f64 value),**保留 M1 的 32B 基线不动**——M1 布局对比数字不因此失效。
-**待定**:M2.4 交叉实验需要 40B 口径时,是否合并成一个带可选 value 的实现(需重测 M1 基线,约 5 分钟,但"已记录基线不悄悄失效"是纪律)。
+32B 纯 key 基线(`SortedEdgeKv`,M1 布局对照)与 40B 带属性版(`SortedEdgeKvWeighted`,执行实验)并存。合并需重测 M1 基线且无学习增量;两实现各 ~60 行,维护成本可忽略。
 
-## D5:Expand 的消费接口 🕐(等 M2.4)
+## D5:Expand 的消费接口 ✅(2026-09-25 M2.4 定案:维持 expandInto)
 
-**当前默认**:统一 `expandInto(idx, dsts_out, weights_out)`——两后端都物化进调用方缓冲。CSR 多付一次拷贝,计入"该后端的布局代价"(诚实定价)。
-**待定**:M2.4 框架税数据出来后,若 CSR-only 的税显著,给 trait 加可选 `expandView`(返回切片视图)——纯增量方法,不动执行器。
+M2.2/M2.3 框架税核算:vec Q4 = 2.9 ns/row ≈ 2×M1 直达扫描(2.6),税 ≈11%,远低于 ×3 验收线;且该税含物化/过滤全链,expandInto 的拷贝份额更小。`expandView` 不做。
 
 ## D6:morsel 切分策略 ✅
 
@@ -62,19 +59,19 @@ comptime 的练习不缺:M2.2 的表达式列化与 `@Vector` 特化是主场。
 
 **定案**:只实现 **per-thread partial → merge**(count/sum 零争用,几乎必赢);砍掉共享 striped hash——它只在"超大基数 group-by"场景有意义,M2 没有该场景。省下的时间投给 D7 的 bitmap A/B。
 
-## D9:batch 大小 🕐(等 M2.4)
+## D9:batch 大小 ✅(2026-09-25 M2.4 敏感性实验定案:1024)
 
-`comptime` 常量 1024(DuckDB STANDARD_VECTOR_SIZE 同量级)。M2.4 做 256/1024/4096 敏感性实验后定。
+实测(scale 20 幂律,Q1–Q4 median ns/row,256/1024/4096):各查询差异均在 **±15% 内**,无单方向趋势(Q1 略偏大、Q2/Q3-hash 略偏 1024、Q3-bitmap 略偏 4096)——瓶颈在访存而非批调度。**定案:`default_batch_size = 1024` 常量**,`--batch` 参数保留仅供复现实验,不做产品化配置。
 
 ## D10:Q3/Q4 语义钉死 ✅
 
 Q3 = 所有 seed 的 2 跳终点**全局去重**计数(顺序无关,等价性测试稳);Q4 = 从 seed 出发的**长度为 3 的路径数**(多重数计);起点集用带工作量上限的随机采样,上限写入 QueryParams——**不引入算子层截断**。衍生 D11。
 
-## D11:KV 后端顶点域 🕐(2026-09-24 讨论新增)
+## D11:KV 后端顶点域 ✅(2026-09-25 M2.4 实施方案 a)
 
-**问题**:CSR 的 Q1 遍历全部顶点;KvStorage 只能表达"有出边的顶点"(没有 vertex KV)——M2.4 做 Q1 跨后端对比时口径不一致。
-**推荐 (a)**:给 KV 后端加顶点 key 空间(模拟 Nebula 的 vertex KV,排序数组即可,工作量小,顺便完整复刻"顶点也是 KV"的设计)。
-备选:(b) ref 的 Q1 改"有出边顶点"口径;(c) Q1 放弃跨后端对比。随 M2.4 交叉实验实施时定案。
+`SortedVertexKv`(key `type(1)+part(3)+vid(8)` → value age)落地,KvStorage 顶点域/属性经它解析,与 CSR 后端口径逐位一致(共用 expect)。
+**Q1 跨后端实测**(scale 20 幂律,vec):CSR 12.7 vs KV 79.1 ns/row(**6.2×**)——与 M1 的布局结论同向(顶点 KV 扫描 = 12B key 定位 + 解码 vs 数组直读),且这次是带完整执行引擎的口径。
+附带发现:KV 稀疏 vid 域上 bitmap dedup 越界(bitmap 按 numVertices 分配,dst 是 vid)——D7"稀疏域仍需哈希"的实证,Q3-KV 强制 hash。
 
 ---
-*2026-09-24 建立;2026-09-24 首轮过审(D3/D8 用户拍板)。下轮复核点:M2.4 的 D4/D5/D9 + D11 定案。*
+*2026-09-24 建立;2026-09-24 首轮过审(D3/D8 用户拍板);2026-09-25 M2.4 复核:D4/D5/D9/D11 全部定案。当前无挂起决策。*

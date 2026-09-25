@@ -97,14 +97,19 @@ fn pgVertexAge(ctx: *const anyopaque, idx: u32) i64 {
 }
 
 // ---------------------------------------------------------------------------
-// KV 后端实现(id = 原始 vid;DECISIONS D10:顶点域为"有出边的顶点"的近似)
+// KV 后端实现(id = 原始 vid)。
+// D11 定案(2026-09-25):支持 vertex key 空间(SortedVertexKv)——顶点域 =
+// vertex KV 全集(与 CSR 口径一致);未提供时退化为"有出边的顶点"近似
 // ---------------------------------------------------------------------------
 
 pub const KvStorage = struct {
     kv: *const kvstore.SortedEdgeKvWeighted,
+    /// 无 vertex_kv 时的顶点域上界(vid < universe)
     universe: usize,
-    /// 顶点属性(按 vid 索引;模拟 Nebula 的 vertex KV,由调用方生成)
+    /// 顶点属性(按 vid 索引;vertex_kv 为 null 时使用)
     ages: []const i64,
+    /// vertex key 空间(D11):提供后顶点域/属性全部经它解析
+    vertex_kv: ?*const kvstore.SortedVertexKv = null,
 
     pub fn storage(self: *const KvStorage) Storage {
         return .{
@@ -120,6 +125,7 @@ pub const KvStorage = struct {
 
 fn kvNumVertices(ctx: *const anyopaque) usize {
     const s: *const KvStorage = @ptrCast(@alignCast(ctx));
+    if (s.vertex_kv) |vkv| return vkv.numVertices();
     return s.universe;
 }
 
@@ -143,6 +149,11 @@ fn kvExpandInto(ctx: *const anyopaque, vid: u32, dsts: [*]u32, weights: [*]f64) 
 
 fn kvIndexOfVid(ctx: *const anyopaque, vid: u64) ?u32 {
     const s: *const KvStorage = @ptrCast(@alignCast(ctx));
+    if (s.vertex_kv) |vkv| {
+        // vertex key 存在即顶点存在(与 CSR 口径一致;无边顶点展开为空)
+        if (vkv.find(vid) != null and vid <= std.math.maxInt(u32)) return @intCast(vid);
+        return null;
+    }
     if (vid >= s.universe) return null;
     const r = s.kv.scanSrc(@intCast(vid));
     return if (r.hi > r.lo) @intCast(vid) else null;
@@ -150,6 +161,10 @@ fn kvIndexOfVid(ctx: *const anyopaque, vid: u64) ?u32 {
 
 fn kvVertexAge(ctx: *const anyopaque, vid: u32) i64 {
     const s: *const KvStorage = @ptrCast(@alignCast(ctx));
+    if (s.vertex_kv) |vkv| {
+        if (vkv.find(vid)) |i| return vkv.ageAt(i);
+        return 0;
+    }
     return s.ages[vid];
 }
 

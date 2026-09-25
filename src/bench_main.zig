@@ -26,6 +26,10 @@ const Config = struct {
     exec: enum { none, volcano, vec, both, par } = .none,
     /// par 模式线程数(0 = 物理核)
     threads: usize = 0,
+    /// vec/par 的批容量(D9;0 = 默认 1024)
+    batch: usize = 0,
+    /// 存储后端(D11;vec/par 模式可切)
+    storage: enum { csr, kv } = .csr,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -101,6 +105,16 @@ fn parseArgs(args: []const []const u8) ?Config {
         } else if (eql(a, "--threads") and i + 1 < args.len) {
             i += 1;
             cfg.threads = std.fmt.parseInt(usize, args[i], 10) catch return null;
+        } else if (eql(a, "--batch") and i + 1 < args.len) {
+            i += 1;
+            cfg.batch = std.fmt.parseInt(usize, args[i], 10) catch return null;
+        } else if (eql(a, "--storage") and i + 1 < args.len) {
+            i += 1;
+            if (eql(args[i], "csr")) {
+                cfg.storage = .csr;
+            } else if (eql(args[i], "kv")) {
+                cfg.storage = .kv;
+            } else return null;
         } else if (eql(a, "--help")) {
             return null;
         } else return null;
@@ -371,7 +385,25 @@ fn runExecBench(w: anytype, io: Io, cfg: Config, csr: *const Graph.Csr, raw: []c
     for (weights) |*x| x.* = @as(f64, @floatFromInt(wr.next() % 1000)) / 1000.0;
     const pg = try a.create(zg.graph.PropertyGraph);
     pg.* = try zg.graph.PropertyGraph.build(a, raw, weights, cfg.seed +% 8);
-    const st = zg.exec.Storage.fromPropertyGraph(pg);
+
+    // 存储后端(D11):CSR 直接用;KV 构建边 KV + vertex KV。
+    // vertex KV 收录全部出现过的顶点,age 逐位取自 pg(两后端语义完全一致,
+    // expect 共用,可交叉验证)
+    var st: zg.exec.Storage = undefined;
+    switch (cfg.storage) {
+        .csr => st = zg.exec.Storage.fromPropertyGraph(pg),
+        .kv => {
+            const kvw = try a.create(zg.kvstore.SortedEdgeKvWeighted);
+            kvw.* = try zg.kvstore.SortedEdgeKvWeighted.build(a, raw, weights);
+            const vkv = try a.create(zg.kvstore.SortedVertexKv);
+            const recs = try a.alloc(zg.kvstore.SortedVertexKv.Rec, pg.csr.numVertices());
+            for (pg.csr.vids, pg.vertex_age, recs) |vid, age, *r| r.* = .{ .vid = vid, .age = age };
+            vkv.* = try zg.kvstore.SortedVertexKv.build(a, recs);
+            const kvs = try a.create(zg.exec.KvStorage);
+            kvs.* = .{ .kv = kvw, .universe = pg.csr.numVertices(), .ages = &.{}, .vertex_kv = vkv };
+            st = kvs.storage();
+        },
+    }
 
     // 起点集:Q2 随机(有出边);Q3/Q4 工作量受限采样(D10)
     var srng = zg.datagen.Splitmix64.init(cfg.seed +% 9);
@@ -536,6 +568,11 @@ fn runParBench(
     kind: []const u8,
 ) !void {
     const galloc = std.heap.smp_allocator;
+    if (cfg.storage == .kv) {
+        // par 的 Q3 bitmap dedup 依赖 CSR 稠密索引域;KV 稀疏 vid 不支持(D7)
+        try w.print("\n[exec {s}] par 模式不支持 --storage kv(Q3 bitmap 依赖稠密索引;KV 实验聚焦 --exec vec 的 Q1 跨后端)\n", .{kind});
+        return;
+    }
     const ncpu = std.Thread.getCpuCount() catch 4;
 
     // Q4 大口径种子(32 个 × 200K 工作量上限;并行/vec 只计数,无 OOM 风险)
@@ -554,7 +591,8 @@ fn runParBench(
     });
     const u_q4p = expect_par.q4_paths;
 
-    try w.print("\n[exec {s}] v3 morsel 并行(每步与 ref 硬对齐,失配即 panic;ncpu={d})\n", .{ kind, ncpu });
+    const cap = if (cfg.batch > 0) cfg.batch else zg.exec.batch.default_batch_size;
+    try w.print("\n[exec {s}] v3 morsel 并行(每步与 ref 硬对齐,失配即 panic;ncpu={d} cap={d} backend={s})\n", .{ kind, ncpu, cap, @tagName(cfg.storage) });
     try zg.bench.printHeader(w, "row");
 
     var base_ns = [4]f64{ 0, 0, 0, 0 };
@@ -570,7 +608,7 @@ fn runParBench(
         // Pool + Executor(常驻管线)每线程数构建一次;measure 只跑查询
         const pool = try zg.exec.parallel.Pool.init(galloc, nt);
         defer pool.deinit();
-        const ex = try zg.exec.parallel.Executor.init(pool, st, galloc, q2_seeds, q3_seeds, q4p_seeds);
+        const ex = try zg.exec.parallel.Executor.init(pool, st, galloc, q2_seeds, q3_seeds, q4p_seeds, cap);
         defer ex.deinit();
 
         const Ctx = struct {
@@ -627,7 +665,7 @@ fn runParBench(
     if (cfg.threads == 0) {
         const pool = try zg.exec.parallel.Pool.init(galloc, thread_set[thread_count - 1]);
         defer pool.deinit();
-        const ex = try zg.exec.parallel.Executor.init(pool, st, galloc, q3_seeds, q3_seeds, q3_seeds);
+        const ex = try zg.exec.parallel.Executor.init(pool, st, galloc, q3_seeds, q3_seeds, q3_seeds, cap);
         defer ex.deinit();
         const CtxA = struct {
             ex: *zg.exec.parallel.Executor,
@@ -668,7 +706,10 @@ fn runVecBench(
     u_q4: u64,
     kind: []const u8,
 ) !void {
-    const cap = zg.exec.batch.default_batch_size;
+    const cap = if (cfg.batch > 0) cfg.batch else zg.exec.batch.default_batch_size;
+    // KV 后端的 dst 是原始 vid(稀疏域),bitmap dedup 会越界——
+    // D7 定案的活例:"稠密 id 域首选位图;稀疏域仍需哈希"
+    const is_kv = cfg.storage == .kv;
 
     const Ctx = struct {
         qa: *zg.query.QueryArena,
@@ -707,7 +748,7 @@ fn runVecBench(
         }
     };
 
-    try w.print("\n[exec {s}] v2 vec 向量化(cap={d})——每步与 ref 对齐,失配即 panic\n", .{ kind, cap });
+    try w.print("\n[exec {s}] v2 vec 向量化(cap={d} backend={s})——每步与 ref 对齐,失配即 panic\n", .{ kind, cap, @tagName(cfg.storage) });
     try zg.bench.printHeader(w, "row");
 
     var med: [4]f64 = .{ 0, 0, 0, 0 };
@@ -730,11 +771,16 @@ fn runVecBench(
     try zg.bench.printLine(w, "Q3 vec(2跳+dedup=hash)", t3, u_q3, "row");
     med[2] = nsPerUnit(t3, u_q3);
 
-    var c3b = Ctx{ .qa = qa, .st = st, .which = 5, .q2_seeds = q3_seeds, .q4_seeds = q4_seeds, .expect = expect, .cap = cap };
-    c3b.step();
-    const t3b = try zg.bench.measure(io, Ctx, &c3b, Ctx.step, 10, cfg.rounds);
-    try zg.bench.printLine(w, "Q3 vec(2跳+dedup=bitmap)", t3b, u_q3, "row");
-    const med3b = nsPerUnit(t3b, u_q3);
+    var med3b: f64 = 0;
+    if (!is_kv) {
+        var c3b = Ctx{ .qa = qa, .st = st, .which = 5, .q2_seeds = q3_seeds, .q4_seeds = q4_seeds, .expect = expect, .cap = cap };
+        c3b.step();
+        const t3b = try zg.bench.measure(io, Ctx, &c3b, Ctx.step, 10, cfg.rounds);
+        try zg.bench.printLine(w, "Q3 vec(2跳+dedup=bitmap)", t3b, u_q3, "row");
+        med3b = nsPerUnit(t3b, u_q3);
+    } else {
+        try w.print("Q3 vec(2跳+dedup=bitmap)  skipped(KV 稀疏 vid 域,见 D7)\n", .{});
+    }
 
     var c4 = Ctx{ .qa = qa, .st = st, .which = 4, .q2_seeds = q3_seeds, .q4_seeds = q4_seeds, .expect = expect, .cap = cap };
     c4.step();
@@ -743,16 +789,15 @@ fn runVecBench(
     med[3] = nsPerUnit(t4, u_q4);
 
     // dedup A/B(D7)
-    if (med[2] > 0) {
+    if (med[2] > 0 and med3b > 0) {
         try w.print("dedup A/B: hash={d:.2} bitmap={d:.2} ns/row(bitmap/hash={d:.2}x)\n", .{ med[2], med3b, med3b / med[2] });
     }
     // v1/v2 加速比(both 模式)
     if (v1med[0] > 0) {
-        try w.print("v2/v1 加速比: Q1={d:.1}x Q2={d:.1}x Q3(hash)={d:.1}x Q3(bitmap)={d:.1}x Q4={d:.1}x\n", .{
+        try w.print("v2/v1 加速比: Q1={d:.1}x Q2={d:.1}x Q3(hash)={d:.1}x Q4={d:.1}x\n", .{
             v1med[0] / med[0],
             v1med[1] / med[1],
             v1med[2] / med[2],
-            v1med[2] / med3b,
             v1med[3] / med[3],
         });
     }

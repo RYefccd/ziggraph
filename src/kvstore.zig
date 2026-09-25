@@ -238,3 +238,68 @@ test "排序 KV:同一 src 的记录连续且可数" {
     }
     try std.testing.expectEqual(@as(usize, 1000), counted);
 }
+
+/// M2.4(D11):vertex key 空间 —— Nebula 顶点也是 KV。
+/// key 布局 type(1)+part(3)+vid(8) 与 edge key 同前缀族;value 携带 age(i64)。
+/// 使 KV 后端的 Q1(全表顶点扫描)与 CSR 后端口径一致。
+pub const SortedVertexKv = struct {
+    pub const Rec = struct { vid: u64, age: i64 };
+
+    records: []Rec, // 按 vid 升序
+
+    pub fn build(a: std.mem.Allocator, recs: []const Rec) !SortedVertexKv {
+        const records = try a.alloc(Rec, recs.len);
+        @memcpy(records, recs);
+        std.sort.pdq(Rec, records, {}, recLess);
+        return .{ .records = records };
+    }
+
+    pub fn numVertices(self: *const SortedVertexKv) usize {
+        return self.records.len;
+    }
+
+    /// 顶点 i(按 vid 序)的属性——Q1 全表扫描的列视图
+    pub fn ageAt(self: *const SortedVertexKv, i: usize) i64 {
+        return self.records[i].age;
+    }
+
+    pub fn vidAt(self: *const SortedVertexKv, i: usize) u64 {
+        return self.records[i].vid;
+    }
+
+    /// 二分定位 vid
+    pub fn find(self: *const SortedVertexKv, vid: u64) ?usize {
+        var lo: usize = 0;
+        var hi: usize = self.records.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.records[mid].vid < vid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < self.records.len and self.records[lo].vid == vid) return lo;
+        return null;
+    }
+
+    fn recLess(_: void, x: Rec, y: Rec) bool {
+        return x.vid < y.vid;
+    }
+};
+
+test "vertex KV:排序、二分、列扫描" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const input = [_]SortedVertexKv.Rec{
+        .{ .vid = 30, .age = 3 }, .{ .vid = 10, .age = 1 }, .{ .vid = 20, .age = 2 },
+    };
+    const vkv = try SortedVertexKv.build(a, &input);
+    try std.testing.expectEqual(@as(usize, 3), vkv.numVertices());
+    try std.testing.expectEqual(@as(u64, 10), vkv.vidAt(0));
+    try std.testing.expectEqual(@as(i64, 2), vkv.ageAt(1));
+    try std.testing.expectEqual(@as(?usize, 2), vkv.find(30));
+    try std.testing.expectEqual(@as(?usize, null), vkv.find(25));
+}
