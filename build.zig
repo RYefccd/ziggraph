@@ -112,6 +112,26 @@ pub fn build(b: *std.Build) void {
     const q_step = b.step("q", "Build the query client");
     q_step.dependOn(&b.addInstallArtifact(q_exe, .{}).step);
 
+    // M7 分片基准:zig build dist -Doptimize=ReleaseFast -- [--scale 20]
+    const dist_exe = b.addExecutable(.{
+        .name = "ziggraph-dist",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/dist_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ziggraph", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(dist_exe);
+    const dist_step = b.step("dist", "Run sharding/pushdown benchmarks");
+    const dist_cmd = b.addRunArtifact(dist_exe);
+    dist_step.dependOn(&dist_cmd.step);
+    if (b.args) |args| {
+        dist_cmd.addArgs(args);
+    }
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business

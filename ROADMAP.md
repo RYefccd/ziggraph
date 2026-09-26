@@ -22,7 +22,9 @@
 | M4 | 图算法物理算子 | ✅ 2026-09-25(DO-BFS/双向/Dijkstra;选修留后) |
 | M5 | WAL 持久化 | ✅ 2026-09-25(group commit 10.6×;kill -9 语义 ✓) |
 | M6 | 服务化 + 异步运行时 | ✅ 2026-09-25(serve/q + DAG 调度器) |
-| M7 | (可选)分片与下推 | ⬜ |
+| M7 | (可选)分片与下推 | ✅ 2026-09-25(edge-cut + SG/PD 交叉矩阵) |
+
+**🎉 M0–M7 全路线完成(2026-09-25)。** 深化方向自选:WSL2 外部对照(RocksDB/LDBC/perf-stat)、D9 batch 敏感性、WSJ/论文级基准报告。
 
 Zig 版本钉住:**0.16.0**。升级 Zig 是独立的任务,不与里程碑混合。
 
@@ -347,11 +349,29 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 
 **对照 Nebula**:`src/graph/scheduler/AsyncMsgNotifyBasedScheduler.cpp`、`src/graph/service/`
 
-## M7(可选):分片与下推
+## M7(可选):分片与下推 ✅ 2026-09-25
 
-不做 Raft。按 VID 哈希把 CSR 分片到 N 进程,协调节点 scatter-gather:
-- 1 跳:VID→进程路由批量聚簇(对照 `StorageClientBase::clusterIdsToHosts`)
-- 2–3 跳:观察 RPC 轮数与数据搬移量随跳数的放大(对照 `GetNeighborsProcessor.cpp:208` 的下推设计)
+- **实现**(`dist.zig` + `dist_main.zig`,`zig build dist`):Nebula 同款 edge-cut(边挂源点,vid%N 分片);进程内多分片 + **逻辑 RPC 计费**(调用次数/传输 vid 数/折算字节——诚实边界:无真网络,真实网络再叠加延迟项只会放大结论)
+- **两种执行形态**:scatter-gather(每跳把 frontier 分组拉回全部出边)vs push-down(分片持本地 visited 逐跳扩展,**每跳转投 emigrants** 到目标分片)
+- **实测**(scale 20,3 跳,256 seeds,PD distinct 与单机 540945/665962 逐轮校验一致):
+
+| 传输量(MB) | 幂律图 SG / PD | 均匀图 SG / PD |
+|---|---:|---:|
+| 2 分片 | **193 / 1.9(103×)** | 13.2 / 2.7 |
+| 8 分片 | **193 / 3.6(54×)** | 13.2 / 4.7(PD 反超) |
+
+**M7 的核心认知(路线收官)**:
+1. **幂律图上"拉边"是灾难**:hub 的 69K 度边 × 每跳全量回传 = 193MB;下推只传 frontier/emigrants(2–4MB)——这就是 Nebula 把 GetNeighbors 下推到 storaged 的定量理由
+2. **均匀图上结论反转**:frontier 巨大而边少,SG 只拉 13MB;PD 的 emigrant 转投反而更多(4.7MB)——**分布式策略必须跟着度分布走**,没有普适赢家
+3. **下推 ≠ 省跨分片跳**(第一版纯本地 BFS 丢跨分片跳,distinct 偏小的现场教学):每跳仍需一轮 emigrant 转投同步,"下推"省的是**中间边回传协调节点**
+4. PARTIAL_SUCCEEDED 语义、Raft 一致性、副本均衡——明确不做(学习目标外)
+
+**对照 Nebula**:`StorageClientBase::clusterIdsToHosts`(批量聚簇)、`GetNeighborsProcessor.cpp:208` 下推算子树
+
+---
+### 收官小结
+
+**M0–M7 全路线完成(2026-09-25)。** 一条完整的图数据库学习路径:类型/内存 → 存储布局(12–40× 差距)→ 三版执行引擎(全链路 182×)→ Cypher 前端 → 图算法算子(DO-BFS 6.6×)→ WAL 持久化(group commit 10.6×)→ 服务化闭环 → 分片下推(103× 传输差)。每个数字都有实测归因,十项设计决策全部定案,四个里程碑级的坑实录在案。深化方向自选:WSL2 外部对照(RocksDB/LDBC/perf-stat)、向量化松弛 Dijkstra、mini-Cascades 优化器。
 
 ---
 

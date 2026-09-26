@@ -26,7 +26,7 @@ zig build bench -Doptimize=ReleaseFast -- [--scale 20 --kind both]   # M1 布局
 
 Zig 版本:**0.16.0**(钉住,见 ROADMAP)。
 
-## 当前状态:M6 ✅(2026-09-25;M7 分片为可选项)
+## 当前状态:M0-M7 🎉 全路线完成(2026-09-25)
 
 **M0–M6 全链路闭环**:客户端发 Cypher 子集 → TCP(serve/q,长度前缀协议)→
 手写解析器 → 绑定 + RBO → 向量化/morsel 执行 → DeltaStore(WAL 持久化)→ 响应。
@@ -65,4 +65,6 @@ M4 实测(scale 20):DO-BFS 时间 **6.58×**/5.03×(幂律/均匀),边扫描省 
 M3 新增:语义对齐 openCypher 的变长 WHERE(过滤绑定终点,
 不截断中间路径)、count(b)=路径绑定数、RBO 规则触发可观测。
 
-下一步:M7(可选)分片与下推,或按兴趣深化任意模块(D9 batch 敏感性、WSL2 外部对照等)。
+**M7 实测**(scale 20, 3 跳, 传输量 SG/PD): 幂律图 **193MB/1.9MB(103×)**; 均匀图 13.2/4.7MB(**结论反转**, PD 反超)——分布式策略必须跟着度分布走。
+
+深化方向自选: WSL2 外部对照(RocksDB/LDBC/perf-stat)、向量化松弛 Dijkstra、mini-Cascades 优化器。

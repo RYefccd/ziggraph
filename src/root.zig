@@ -20,6 +20,7 @@ pub const algo = @import("algo/mod.zig");
 pub const wal = @import("wal.zig");
 pub const store = @import("store.zig");
 pub const store_storage = @import("store_storage.zig");
+pub const dist = @import("dist.zig");
 pub const protocol = @import("protocol.zig");
 pub const async = @import("async/mod.zig");
 
@@ -40,6 +41,7 @@ test {
     _ = wal;
     _ = store;
     _ = store_storage;
+    _ = dist;
     _ = protocol;
     _ = async;
 }
