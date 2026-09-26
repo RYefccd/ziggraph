@@ -227,7 +227,7 @@ fn buildSeedRangesAdaptive(a: std.mem.Allocator, st: Storage, seeds: []const u32
 
 pub const PipeKind = enum { q2, q3, q4 };
 
-const edge_schema = [_]batch_mod.ColumnKind{ .u32vid, .f64 };
+const edge_schema = [_]batch_mod.ColumnKind{ .u32vid, .f64, .i64 }; // 同 vec.edge_schema(M3 加 age 列)
 const edge_names = [_][]const u8{ "dst", "weight" };
 
 pub const ThreadPipe = struct {

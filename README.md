@@ -26,11 +26,15 @@ zig build bench -Doptimize=ReleaseFast -- [--scale 20 --kind both]   # M1 布局
 
 Zig 版本:**0.16.0**(钉住,见 ROADMAP)。
 
-## 当前状态:M2 ✅(2026-09-25 收口,下一步 M3 前端)
+## 当前状态:M3 ✅(2026-09-25,下一步 M4 图算法算子)
 
-M0–M2 全链路交付:Value/arena → 存储布局(CSR vs KV + vertex KV)→ **三版执行引擎**
-(v1 Volcano 行式 → v2 向量化(列化表达式编译器 + 两阶段 Expand 物化 + @Vector 过滤)
-→ v3 morsel 并行(自写 worker pool + 常驻 Executor 管线))。
+M0–M3 交付:Value/arena → 存储布局 → 三版执行引擎 → **前端**(手写 Cypher 子集
+递归下降解析器 + 逻辑计划 + 3 条 RBO 规则 + 绑定 + 物化复用 vec 算子)。
+
+```bash
+# M3 能力一览(测试覆盖):
+# MATCH (a:Person {id: 5})-[r:KNOWS*1..2]->(b) WHERE b.age > 30 RETURN count(b) LIMIT 10
+```
 
 **M2 总矩阵**(scale 20 幂律图,median ns/row):
 
@@ -43,6 +47,9 @@ M0–M2 全链路交付:Value/arena → 存储布局(CSR vs KV + vertex KV)→ *
 
 行式→列式 4–11×(行开销随算子链放大)→ bitmap dedup 再 3.7×(hub 邻居集中)→
 并行再 3–7×(访存延迟被掩盖,均匀图 Q4 超线性 9.6× 是直接证据)。
-全部数字有实测归因;10 项设计决策全部定案(DECISIONS.md);并行七坑实录见 ROADMAP M2.3。
 
-下一步:**M3 前端**(手写 Cypher 子集解析器 → 逻辑计划 → RBO,filter 下推等)。
+M3 新增:语义对齐 openCypher 的变长 WHERE(过滤绑定终点,
+不截断中间路径)、count(b)=路径绑定数、RBO 规则触发可观测。
+
+下一步:**M4 图算法物理算子**(变长 BFS/dijkstra/双向、@prefetch bitmap frontier;
+业界方向优化 BFS 实验也在此)。

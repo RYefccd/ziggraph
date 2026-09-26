@@ -19,9 +19,10 @@ const VidIndex = @import("../graph.zig").VidIndex;
 const ref = @import("ref.zig");
 
 pub const q1_schema = [_]batch_mod.ColumnKind{ .u32vid, .i64 };
-pub const edge_schema = [_]batch_mod.ColumnKind{ .u32vid, .f64 };
+/// M3:expand 输出加顶点属性 age(WHERE b.age 的列上下文)
+pub const edge_schema = [_]batch_mod.ColumnKind{ .u32vid, .f64, .i64 };
 const q1_names = [_][]const u8{ "id", "age" };
-const edge_names = [_][]const u8{ "dst", "weight" };
+pub const edge_names = [_][]const u8{ "dst", "weight", "age" };
 
 pub const Operator = struct {
     ctx: *anyopaque,
@@ -55,8 +56,7 @@ const ScanAgeOp = struct {
         }
         self.cur += take;
         out.len = take;
-        out.cols[0].len = take;
-        out.cols[1].len = take;
+        for (out.cols) |*c| c.len = take;
         return take;
     }
 };
@@ -90,8 +90,7 @@ pub const SeedsOp = struct {
             }
         }
         out.len = k;
-        out.cols[0].len = k;
-        out.cols[1].len = k;
+        for (out.cols) |*c| c.len = k;
         return k; // 全部种子发完且 k==0 → EOS
     }
 };
@@ -151,6 +150,7 @@ pub const ExpandOp = struct {
         const self: *ExpandOp = @ptrCast(@alignCast(ctx));
         const dsts = out.cols[0].u32s;
         const ws = out.cols[1].f64s;
+        const ages = out.cols[2].i64s;
         while (true) {
             var out_len: usize = 0;
             while (out_len < out.capacity) {
@@ -170,13 +170,13 @@ pub const ExpandOp = struct {
                 const take = @min(out.capacity - out_len, self.row_rem);
                 @memcpy(dsts[out_len..][0..take], self.scratch_d[self.row_off..][0..take]);
                 @memcpy(ws[out_len..][0..take], self.scratch_w[self.row_off..][0..take]);
+                for (0..take) |i| ages[out_len + i] = self.st.vertexAge(self.scratch_d[self.row_off + i]);
                 out_len += take;
                 self.row_off += take;
                 self.row_rem -= take;
             }
             out.len = out_len;
-            out.cols[0].len = out_len;
-            out.cols[1].len = out_len;
+            for (out.cols) |*c| c.len = out_len;
             if (out_len > 0) return out_len;
             if (self.done) return 0;
             self.pullChild();
@@ -211,28 +211,23 @@ const FilterOp = struct {
             if (n == 0) return 0;
             self.compiled.eval(out, n);
             const keep = self.compiled.keep;
-            const c0 = out.cols[0];
-            const c1 = out.cols[1];
-            var k: usize = 0;
-            for (0..n) |i| {
-                if (!keep[i]) continue;
-                switch (c0.kind) {
-                    .u32vid => c0.u32s[k] = c0.u32s[i],
-                    .i64 => c0.i64s[k] = c0.i64s[i],
-                    .f64 => c0.f64s[k] = c0.f64s[i],
-                    .boolean => c0.bools[k] = c0.bools[i],
+            // 全列原地压缩(泛化列数;M3 expand 输出 3 列)
+            for (out.cols) |*c| {
+                var k: usize = 0;
+                for (0..n) |i| {
+                    if (!keep[i]) continue;
+                    switch (c.kind) {
+                        .u32vid => c.u32s[k] = c.u32s[i],
+                        .i64 => c.i64s[k] = c.i64s[i],
+                        .f64 => c.f64s[k] = c.f64s[i],
+                        .boolean => c.bools[k] = c.bools[i],
+                    }
+                    k += 1;
                 }
-                switch (c1.kind) {
-                    .u32vid => c1.u32s[k] = c1.u32s[i],
-                    .i64 => c1.i64s[k] = c1.i64s[i],
-                    .f64 => c1.f64s[k] = c1.f64s[i],
-                    .boolean => c1.bools[k] = c1.bools[i],
-                }
-                k += 1;
+                c.len = k;
             }
+            const k = out.cols[0].len;
             out.len = k;
-            out.cols[0].len = k;
-            out.cols[1].len = k;
             if (k > 0) return k;
             // 整批被滤空 → 继续拉
         }
@@ -315,8 +310,7 @@ const DedupOp = struct {
                 k += 1;
             }
             out.len = k;
-            out.cols[0].len = k;
-            out.cols[1].len = k;
+            for (out.cols) |*c| c.len = k;
             if (k > 0) return k;
         }
     }

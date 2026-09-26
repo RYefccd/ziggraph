@@ -18,8 +18,8 @@
 | M0 | Zig 基础 + Value/内存模型 | ✅ 2026-09-24 |
 | M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
 | M2 | 执行引擎(迭代器→向量化→morsel) | ✅ 2026-09-25(M2.0–M2.4 全部完成) |
-| M3 | 解析器 + 计划生成 + RBO | ⬜ 下一步 |
-| M4 | 图算法物理算子 | ⬜ |
+| M3 | 解析器 + 计划生成 + RBO | ✅ 2026-09-25 |
+| M4 | 图算法物理算子 | ⬜ 下一步 |
 | M5 | WAL 持久化 | ⬜ |
 | M6 | 服务化 + 异步运行时 | ⬜ |
 | M7 | (可选)分片与下推 | ⬜ |
@@ -260,13 +260,19 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 
 **对照 Nebula / 阅读**:`src/graph/executor/`(`Query.h` 算子族、`Executor.cpp:767` runMultiJobs 即 morsel 思想)、`src/graph/context/iterator/`(SequentialIter 行式 ≈ 我们 v1;**Nebula 没有向量化层,v2 是"超越参照系"的一步**)、`src/storage/exec/EdgeNode.h`(下推算子、skipDecode_ 优化)。论文:Volcano(Graefe 1994)、X100(Boncz CIDR 2005)、Morsel(Leis SIGMOD 2014)、DuckDB(SIGMOD 2020)
 
-## M3:前端——解析、计划、规则优化(3–4 周)
+## M3:前端——解析、计划、规则优化(3–4 周)✅ 2026-09-25
 
-- Cypher 微子集:`MATCH (a:Person {id:$v})-[:KNOWS*1..2]->(b) WHERE b.age > 30 RETURN count(b)`
-- 手写递归下降解析器(不用生成器)→ AST → 逻辑计划 → 物理计划映射到 M2 算子
-- RBO:filter/limit 下推、列裁剪;`EXPLAIN` 输出;测试断言"filter 确实推到了 Expand 之下"
+- **语法层**(`src/front/cypher.zig`):手写递归下降 lexer + parser(不用生成器;openCypher ANTLR grammar 做规则参照)。子集:`MATCH (a:Label {id: 5})-[r:KNOWS*lo..hi]->(b) WHERE <单谓词> RETURN count(b)|b.age|b [LIMIT n]`;关键字大小写不敏感;AND/OR 组合、多 pattern、无向边显式拒绝(有拒绝测试)
+- **计划层**(`src/front/plan.zig`):AST → 逻辑计划(Scan/Expand/Filter/Limit/Aggregate,自底向上)+ **绑定阶段**(谓词列 `b.age` → 管线列 `age`)
+- **RBO**:三条规则迭代到不动点,RuleStat 记录触发供 EXPLAIN——
+  R1 FilterIntoScan(常量谓词下推,恒真/恒假与位置无关所以安全;属性谓词保守不下推,留 M4)、R2 LimitBelowFilter(Limit 穿过 1..1 Expand)、R3 LimitToScan(吸收为种子截断)。**语义边界全部有注释和测试**
+- **物化**:execute() 复用 M2 vec 算子——变长 = frontier 逐层,1 跳 Expand 算子循环复用;WHERE 语义对齐 openCypher(过滤**绑定终点**,不截断中间路径——frontier 用未过滤展开,收集跳用列化谓词独立判行)
+- **语义澄清(测试钉死)**:本引擎 `count(b)` = 路径绑定数(每条路径贡献 1),与 M2 ref 的 q3_distinct(去重)是两种合法语义;计数截断 LIMIT 作用于最终计数
+- **修出的坑**:lexer `]->` 切成 `]`+`->`(parser 对齐单 token);测试图 ages 栈数组悬垂(第三例!arena 分配);expectEqual 不能比切片
 
-**对照 Nebula**:`src/parser/parser.yy`(结构)、`src/graph/validator/Validator.cpp:53`、`src/graph/planner/`、`src/graph/optimizer/`(先做无 Memo 简化版,理解后可试 mini-Cascades)
+**验收对照**:52/52 测试双模式全绿;端到端手算对照(Q1 形态 ×4:无谓词/变长/带谓词/LIMIT)全过;cypher 解析含非法输入拒绝测试
+
+**对照 Nebula**:`src/parser/parser.yy`(结构)、`src/graph/validator/Validator.cpp:53`、`src/graph/planner/`、`src/graph/optimizer/`(无 Memo 简化版;mini-Cascades 留作 M4 选修)
 
 **阅读**:Cascades(Graefe 1995)
 
