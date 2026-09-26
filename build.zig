@@ -61,6 +61,26 @@ pub fn build(b: *std.Build) void {
         algo_cmd.addArgs(args);
     }
 
+    // M5 持久化基准:zig build wal -Doptimize=ReleaseFast -- [--edges 200000]
+    const wal_exe = b.addExecutable(.{
+        .name = "ziggraph-wal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wal_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ziggraph", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(wal_exe);
+    const wal_step = b.step("wal", "Run WAL/delta-store benchmarks");
+    const wal_cmd = b.addRunArtifact(wal_exe);
+    wal_step.dependOn(&wal_cmd.step);
+    if (b.args) |args| {
+        wal_cmd.addArgs(args);
+    }
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business

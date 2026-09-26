@@ -20,8 +20,8 @@
 | M2 | 执行引擎(迭代器→向量化→morsel) | ✅ 2026-09-25(M2.0–M2.4 全部完成) |
 | M3 | 解析器 + 计划生成 + RBO | ✅ 2026-09-25 |
 | M4 | 图算法物理算子 | ✅ 2026-09-25(DO-BFS/双向/Dijkstra;选修留后) |
-| M5 | WAL 持久化 | ⬜ 下一步 |
-| M6 | 服务化 + 异步运行时 | ⬜ |
+| M5 | WAL 持久化 | ✅ 2026-09-25(group commit 10.6×;kill -9 语义 ✓) |
+| M6 | 服务化 + 异步运行时 | ⬜ 下一步 |
 | M7 | (可选)分片与下推 | ⬜ |
 
 Zig 版本钉住:**0.16.0**。升级 Zig 是独立的任务,不与里程碑混合。
@@ -305,13 +305,31 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 
 **对照 Nebula**:`src/graph/executor/algo/`(ShortestPath/AllPaths/Subgraph——注意早停与内存控制)
 
-## M5:持久化与 WAL(2–3 周)
+## M5:持久化与 WAL(2–3 周)✅ 2026-09-25
 
 > 设计蓝图(写 WAL + CSR 主干 + delta 区 + 后台重整)见上文《M1 延伸:CSR + KV 结合布局》小节;Kuzu 是最同构的参照实现。
 
-- WAL + group commit + 可配 fsync 策略:三档写吞吐对比(每事务/每批/不 fsync)
-- 快照 = 全量 dump CSR,mmap 加载(`std.posix.mmap`)
-- 验收:`kill -9` 不丢已确认写入
+- **WAL**(`wal.zig`):32B 记录 `[len][crc32][lsn+src+dst+weight]`,顺序追加;三档 fsync 策略(each/batch(k)/none);撕裂 tail = 崩溃语义(半条丢弃,CRC 不过即停);lsn 单调 + 快照水位
+- **DeltaStore**(`store.zig`):CSR 主干(读)+ per-vertex delta(写,O(1) 追加);`neighbors = CSR 段 ++ delta 段`;`compact()` 全量重建吸收 delta(offsets 按 universe 预分配——顶点增长不越界);快照 = 主干整段 dump(Windows 无 mmap,整读加载;`std.posix.mmap` 版留 WSL2);恢复 = load 快照 + 重放 lsn > 水位
+- **CLI**:`zig build wal -- [--edges 200000]`(三档吞吐/hub delta 读/compact/恢复)
+
+**实测**(20 万边,70% 写入 64 个热点顶点):
+
+| 指标 | 数值 |
+|---|---:|
+| fsync each | 28.7 万 edges/s |
+| **fsync batch(512)** | **303 万 edges/s(group commit 10.6×)** |
+| no fsync | 270 万 edges/s(与 batch 同量级 → fsync 成本被摊薄到可忽略) |
+| hub delta 读 vs CSR 读 | 1.8 vs 1.8 ns/edge(小段连续内存,不输主干) |
+| compact 20 万边 | 9.9 ms,语义不变(测试钉死) |
+| 恢复:重放 10 万条 | 1.65 s,可见边 200000/200000(kill -9 语义 ✓) |
+
+**核心认知**:
+1. **group commit 是吞吐的生命线**:每次事务 fsync 28.7万/s → 批量 fsync 303万/s(10.6×),再往上"完全不 fsync"几乎不再涨——批量把 fsync 成本摊薄到每边可忽略,这就是 Nebula raft batch / MySQL group commit 存在的理由
+2. **delta 区并不慢**:hub 的 2292 条 delta 边读速度与 CSR 主干持平(都是连续内存);delta 的真正代价是"每顶点一跳间接 + 无法整段预取",要等 delta 更大才显现
+3. **checkpoint 流程语义**:snapshot 只固化 CSR 主干,**compact 必须先于 snapshot**(实证:漏 compact 则快照丢光 delta,恢复"丢数据");恢复时 offsets 尾部槽须填快照末值,否则重放新增顶点的 CSR 段下溢(第三个内存布局类 bug)
+
+**验收**:kill -9 语义(丢内存不丢已确认写入)✓;compact 前后 neighbors 语义不变 ✓;撕裂 tail 容忍 ✓;61/61 测试双模式全绿
 
 **对照 Nebula**:`src/kvstore/wal/`(FileBasedWal、AtomicLogBuffer)、`src/kvstore/Part.cpp:215`(commitLogs 批量原子提交)
 

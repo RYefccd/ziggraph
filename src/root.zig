@@ -17,6 +17,8 @@ pub const bench = @import("bench.zig");
 pub const exec = @import("exec/mod.zig");
 pub const front = @import("front/mod.zig");
 pub const algo = @import("algo/mod.zig");
+pub const wal = @import("wal.zig");
+pub const store = @import("store.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -32,4 +34,6 @@ test {
     _ = exec;
     _ = front;
     _ = algo;
+    _ = wal;
+    _ = store;
 }

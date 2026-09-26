@@ -26,21 +26,17 @@ zig build bench -Doptimize=ReleaseFast -- [--scale 20 --kind both]   # M1 布局
 
 Zig 版本:**0.16.0**(钉住,见 ROADMAP)。
 
-## 当前状态:M4 ✅(2026-09-25,下一步 M5 WAL 持久化)
+## 当前状态:M5 ✅(2026-09-25,下一步 M6 服务化+异步)
 
-M0–M4 交付:Value/arena → 存储布局 → 三版执行引擎 → 前端 → **图算法算子**
-(BFS push/pull 双方向 + 方向优化切换、Dijkstra、双向 BFS;`zig build algo`)。
+M0–M5 交付:Value/arena → 存储布局 → 三版执行引擎 → 前端 → 图算法算子 →
+**持久化**(WAL 三档 fsync + CSR 主干/delta 双区 + checkpoint + 崩溃恢复;`zig build wal`)。
 
-**M4 实测**(scale 20):
+**M5 实测**(20 万边,70% hub 写入):fsync each 28.7万/s → **group commit 303万/s
+(10.6×)** → no-fsync 270万/s(fsync 成本被批量摊薄到可忽略);恢复重放 10 万条
+1.65s,可见边 200000/200000(kill -9 语义 ✓);compact 语义不变(测试钉死)。
 
-| 指标 | 幂律图 | 均匀图 |
-|---|---:|---:|
-| DO-BFS 时间收益 | **6.58×** | 5.03× |
-| DO-BFS 边扫描节省 | **16.38×** | 1.66× |
-| 双向 BFS 搜索树占比 | **0.7%** | 0.7% |
-
-同一算法,两类图上收益来源不同:幂律图 pull 直接跳过 hub 的边扫描(16×),
-均匀图省的是每边成本。双向 BFS 是 hub 问题的第二把刀(省点 vs DO 省边)。
+M4 实测(scale 20):DO-BFS 时间 **6.58×**/5.03×(幂律/均匀),边扫描省 **16.38×**/1.66×;
+双向 BFS 搜索树 **0.7%**。
 
 ```bash
 # M3 能力一览(测试覆盖):
