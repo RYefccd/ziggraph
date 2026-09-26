@@ -41,6 +41,26 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // M4 算法基准:zig build algo -Doptimize=ReleaseFast -- [--scale 20 ...]
+    const algo_exe = b.addExecutable(.{
+        .name = "ziggraph-algo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/algo_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ziggraph", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(algo_exe);
+    const algo_step = b.step("algo", "Run graph algorithm benchmarks (BFS/DO-BFS/Dijkstra/bi-BFS)");
+    const algo_cmd = b.addRunArtifact(algo_exe);
+    algo_step.dependOn(&algo_cmd.step);
+    if (b.args) |args| {
+        algo_cmd.addArgs(args);
+    }
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business

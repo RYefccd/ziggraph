@@ -19,8 +19,8 @@
 | M1 | 图存储布局(CSR vs KV)+ 行编解码 | ✅ 2026-09-24(核心;RocksDB/LDBC/perf-stat 留 WSL2) |
 | M2 | 执行引擎(迭代器→向量化→morsel) | ✅ 2026-09-25(M2.0–M2.4 全部完成) |
 | M3 | 解析器 + 计划生成 + RBO | ✅ 2026-09-25 |
-| M4 | 图算法物理算子 | ⬜ 下一步 |
-| M5 | WAL 持久化 | ⬜ |
+| M4 | 图算法物理算子 | ✅ 2026-09-25(DO-BFS/双向/Dijkstra;选修留后) |
+| M5 | WAL 持久化 | ⬜ 下一步 |
 | M6 | 服务化 + 异步运行时 | ⬜ |
 | M7 | (可选)分片与下推 | ⬜ |
 
@@ -276,14 +276,32 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 
 **阅读**:Cascades(Graefe 1995)
 
-## M4:图算法作为物理算子(3–4 周)
+## M4:图算法作为物理算子(3–4 周)✅ 2026-09-25(核心;全路径枚举/WCOJ 选修留后)
 
-- 变长扩展 1..k:BFS frontier 逐层;visited 集合 bitmap vs 哈希对比
-- 最短路:Dijkstra → 双向 BFS,幂律图上双向的收益
-- 全路径枚举:内存水位控制(arena 设计的真正考验)
-- 选修:triangle counting、worst-case optimal join
+- **基础设施**(`graph.zig`):`denseEdgeList`(稠密边表)+ `ReverseCsr`(入边索引,dst 聚集,布局与 Csr 同构)——pull 侧的地基
+- **BFS 双方向**(`algo/bfs.zig`):top-down(push)与 bottom-up(pull,未访问点反查入边命中 frontier 即停——**完全跳过 hub**),简化版 Beamer 切换启发(≥n/20 转 pull,<n/50 转 push);工作量口径 = edges_scanned
+- **最短路**(`algo/sp.zig`):Dijkstra(自写 30 行二叉堆,权重对齐 PropertyGraph)+ 双向 BFS(交替扩展较小 frontier,相遇即层次和)
+- **CLI**:`zig build algo -- [--scale 20 --kind both]`
 
-**验收**:Q4 上"逐层向量化 BFS" vs "朴素路径枚举";超级节点对 batch 切分与 dedup 的冲击。
+**实测**(scale 20,8T 机器单线程口径):
+
+| 指标 | 幂律图 | 均匀图 |
+|---|---:|---:|
+| DO-BFS 时间收益 vs push | **6.58×** | 5.03× |
+| DO-BFS 边扫描节省 | **16.38×**(16.6M→1.0M) | 1.66× |
+| 双向 BFS visited 比(双向/单向) | **0.007**(搜索树 0.7%!) | 0.007 |
+| 双向 BFS 时间收益 | 12.5× | 8.1× |
+| Dijkstra | 1.18 s/query | 2.83 s/query |
+
+**核心认知(M4 的学习成果)**:
+1. **DO-BFS 的收益结构在两类图上截然不同**:幂律图省的是"边扫描"本身(16×——pull 让 69K 度的 hub 根本不被扫);均匀图省的是"每边成本"(pull 命中即 break + 后期未访问点稀疏,1.66× 边扫描换 5× 时间)——同一算法,两种收益来源
+2. **双向 BFS 是 hub 问题的第二把刀**:0.7% 搜索树意味着绕开了"从 hub 一侧膨胀"的代价;它与 DO-BFS 互补(DO 省**边**、双向省**点**)
+3. **本阶段第三个悬垂指针案例**:ReverseCsr.build 的 counts 就地存 offsets[1..] 再做前缀和,偏移位错半格 → 散射留洞 → srcs 读到未初始化内存(0xAAAAAA…越界),还连带伪装成"双向 BFS 误报不可达"。教训:**计数数组与 offsets 分开分配**,偏移位错误靠最小复现打印定位
+4. Dijkstra 慢的归因留作开放题(每点 vtable 间接 + 堆操作;向量化松弛是 M5+ 方向)
+
+**对照 Nebula / 阅读**:Beamer et al., Direction-Optimizing BFS (2012);GAPBS 的 push/pull 实现;`src/graph/executor/algo/`(Nebula 的最短路执行器如何处理早停)
+
+**验收**:DO 与 push visited/levels 逐位一致(随机图多种子);Dijkstra vs Bellman-Ford oracle 一致;双向与单向 dist 一致——全部测试钉死(59/59)
 
 **对照 Nebula**:`src/graph/executor/algo/`(ShortestPath/AllPaths/Subgraph——注意早停与内存控制)
 

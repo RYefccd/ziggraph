@@ -1,0 +1,10 @@
+//! M4:图算法物理算子
+
+pub const bfs = @import("bfs.zig");
+pub const sp = @import("sp.zig");
+
+test {
+    // 显式引用(Zig 测试发现不随命名空间传递)
+    _ = bfs;
+    _ = sp;
+}

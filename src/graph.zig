@@ -154,6 +154,62 @@ pub const Csr = struct {
     pub fn degree(self: *const Csr, idx: u32) u64 {
         return self.offsets[idx + 1] - self.offsets[idx];
     }
+
+    /// 稠密边表(与 edges 同序):方向优化 BFS 的反向索引输入(M4)
+    pub fn denseEdgeList(self: *const Csr, a: std.mem.Allocator) !struct { src: []u32, dst: []u32 } {
+        const m = self.numEdges();
+        const src = try a.alloc(u32, m);
+        const dst = try a.alloc(u32, m);
+        var k: usize = 0;
+        for (0..self.numVertices()) |i| {
+            const idx: u32 = @intCast(i);
+            for (self.neighbors(idx)) |e| {
+                src[k] = idx;
+                dst[k] = e.dst;
+                k += 1;
+            }
+        }
+        return .{ .src = src, .dst = dst };
+    }
+};
+
+/// M4:反向 CSR(入边索引,dst 聚集,稠密 u32 域)—— DO-BFS 的 pull 侧。
+/// 与 Csr 平行:邻接语义反向,布局与代价结构完全一致(8B/边连续扫描)
+pub const ReverseCsr = struct {
+    offsets: []u64,
+    srcs: []u32,
+    n: usize,
+
+    pub fn build(a: std.mem.Allocator, ddst: []const u32, dsrc: []const u32, n: usize) !ReverseCsr {
+        // counts 独立数组(教训:counts 就地存 offsets[1..] 再做前缀和,
+        // 偏移位错半格 → 散射留洞 → srcs 读到未初始化内存,2026-09-25 实证)
+        const counts = try a.alloc(u64, n + 1);
+        defer a.free(counts);
+        @memset(counts, 0);
+        for (ddst) |d| counts[d + 1] += 1;
+
+        const offsets = try a.alloc(u64, n + 1);
+        offsets[0] = 0;
+        for (0..n) |i| offsets[i + 1] = offsets[i] + counts[i + 1];
+
+        const srcs = try a.alloc(u32, dsrc.len);
+        const cursor = try a.alloc(u64, n);
+        defer a.free(cursor);
+        @memcpy(cursor, offsets[0..n]);
+        for (ddst, dsrc) |d, s| {
+            srcs[cursor[d]] = s;
+            cursor[d] += 1;
+        }
+        return .{ .offsets = offsets, .srcs = srcs, .n = n };
+    }
+
+    pub inline fn inNeighbors(self: *const ReverseCsr, idx: u32) []const u32 {
+        return self.srcs[self.offsets[idx]..self.offsets[idx + 1]];
+    }
+
+    pub fn inDegree(self: *const ReverseCsr, idx: u32) u64 {
+        return self.offsets[idx + 1] - self.offsets[idx];
+    }
 };
 
 /// 属性图(M2.0):CSR 拓扑 + 属性列存。
@@ -246,3 +302,4 @@ test "CSR:邻居与输入边集一致(多重集)" {
     // 不存在的顶点 → 空邻接
     try std.testing.expectEqual(@as(usize, 0), csr.neighborsOfVid(12345).len);
 }
+
