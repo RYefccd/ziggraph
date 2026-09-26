@@ -26,10 +26,17 @@ zig build bench -Doptimize=ReleaseFast -- [--scale 20 --kind both]   # M1 布局
 
 Zig 版本:**0.16.0**(钉住,见 ROADMAP)。
 
-## 当前状态:M5 ✅(2026-09-25,下一步 M6 服务化+异步)
+## 当前状态:M6 ✅(2026-09-25;M7 分片为可选项)
 
-M0–M5 交付:Value/arena → 存储布局 → 三版执行引擎 → 前端 → 图算法算子 →
-**持久化**(WAL 三档 fsync + CSR 主干/delta 双区 + checkpoint + 崩溃恢复;`zig build wal`)。
+**M0–M6 全链路闭环**:客户端发 Cypher 子集 → TCP(serve/q,长度前缀协议)→
+手写解析器 → 绑定 + RBO → 向量化/morsel 执行 → DeltaStore(WAL 持久化)→ 响应。
+另有自写 DAG 调度器(复刻 Nebula 失败广播语义)与 Store→Storage 适配器。
+
+```bash
+zig build serve -Doptimize=ReleaseFast && zig-out/bin/ziggraph-serve --port 8100
+zig build q     -Doptimize=ReleaseFast && zig-out/bin/ziggraph-q \
+  --port 8100 'MATCH (a {id: 0})-[:KNOWS*1..2]->(b) WHERE b.age > 30 RETURN count(b)'
+```
 
 **M5 实测**(20 万边,70% hub 写入):fsync each 28.7万/s → **group commit 303万/s
 (10.6×)** → no-fsync 270万/s(fsync 成本被批量摊薄到可忽略);恢复重放 10 万条
@@ -58,5 +65,4 @@ M4 实测(scale 20):DO-BFS 时间 **6.58×**/5.03×(幂律/均匀),边扫描省 
 M3 新增:语义对齐 openCypher 的变长 WHERE(过滤绑定终点,
 不截断中间路径)、count(b)=路径绑定数、RBO 规则触发可观测。
 
-下一步:**M5 WAL 持久化**(写 WAL + CSR 主干 + delta 区 + 后台重整;group commit
-与 fsync 三档实验;`kill -9` 不丢已确认写入——蓝图见 ROADMAP M1 延伸小节)。
+下一步:M7(可选)分片与下推,或按兴趣深化任意模块(D9 batch 敏感性、WSL2 外部对照等)。

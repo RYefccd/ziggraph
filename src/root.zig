@@ -19,6 +19,9 @@ pub const front = @import("front/mod.zig");
 pub const algo = @import("algo/mod.zig");
 pub const wal = @import("wal.zig");
 pub const store = @import("store.zig");
+pub const store_storage = @import("store_storage.zig");
+pub const protocol = @import("protocol.zig");
+pub const async = @import("async/mod.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -36,4 +39,7 @@ test {
     _ = algo;
     _ = wal;
     _ = store;
+    _ = store_storage;
+    _ = protocol;
+    _ = async;
 }

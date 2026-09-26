@@ -21,7 +21,7 @@
 | M3 | 解析器 + 计划生成 + RBO | ✅ 2026-09-25 |
 | M4 | 图算法物理算子 | ✅ 2026-09-25(DO-BFS/双向/Dijkstra;选修留后) |
 | M5 | WAL 持久化 | ✅ 2026-09-25(group commit 10.6×;kill -9 语义 ✓) |
-| M6 | 服务化 + 异步运行时 | ⬜ 下一步 |
+| M6 | 服务化 + 异步运行时 | ✅ 2026-09-25(serve/q + DAG 调度器) |
 | M7 | (可选)分片与下推 | ⬜ |
 
 Zig 版本钉住:**0.16.0**。升级 Zig 是独立的任务,不与里程碑混合。
@@ -333,11 +333,17 @@ M1 量出的矛盾——CSR 读优 / KV 写优且可分区可复制——正是�
 
 **对照 Nebula**:`src/kvstore/wal/`(FileBasedWal、AtomicLogBuffer)、`src/kvstore/Part.cpp:215`(commitLogs 批量原子提交)
 
-## M6:服务化 + 自建异步运行时(2–3 周)
+## M6:服务化 + 自建异步运行时(2–3 周)✅ 2026-09-25
 
-- TCP 服务器 + 长度前缀二进制协议;每连接一线程或 libxev 事件循环
-- 自写 ~500 行 future/executor,复刻 `AsyncMsgNotifyBasedScheduler` 语义:DAG in-degree 计数 + 完成回调 + 失败广播
-- 至此闭环:客户端发 Cypher 子集 → 解析 → 优化 → 向量化并行执行 → 返回
+- **DAG 调度器**(`async/dag.zig`,~200 行):三条 Nebula 语义——①in-degree 原子计数,依赖全完成即触发;②**失败向全树广播**,未执行节点统一转 cancelled;③worker 线程池执行 + 主线程等待终结态。真实踩坑:**失败路径也必须对 dependents 做 in-degree 通知**,否则下游永不入队、无法被取消 → 主线程死等(死锁实证;Nebula notifyError 主动遍历取消是同一个问题的主动版)
+- **协议**(`protocol.zig`):请求 `[magic 'ZG'][len][查询文本]`、响应 `[status][len][结果]`;帧编解码与查询处理(handleQuery 纯函数)分离,各自可测;坏 magic/截断/超限防护
+- **StoreStorage 适配器**(`store_storage.zig`):DeltaStore → Storage trait——执行引擎直接服务持久化存储
+- **serve/q**(`serve_main.zig`/`q_main.zig`):TCP 监听(0.16 `Io.net`)+ 每连接一线程 + 每请求独立 QueryArena;真 socket 端到端验证(WHERE 查询 COUNT=1948 / 解析错误 / 不存在顶点 COUNT=0 / 重复查询稳定)
+- **闭环达成**:客户端文本 → TCP → 解析 → 绑定 → RBO → 向量化执行 → 响应
+
+**M6 的坑**:①跨分配器 free(resp.result 分配在查询 arena 却用 gpa free → SmpAllocator 对齐 panic,连接线程 abort);②旧 serve 进程锁住 zig-out exe,install AccessDenied,q 一直连着带 bug 的旧二进制(冒烟结果诡异的一半原因);③Git Bash 控制台对 Windows exe 输出的交错显示,差点误导成协议 bug——**落文件验证**才看清全貌
+
+**对照 Nebula**:`src/graph/scheduler/AsyncMsgNotifyBasedScheduler.cpp`(语义来源)、`src/graph/service/GraphServer.cpp`(Thrift 监听形态)
 
 **对照 Nebula**:`src/graph/scheduler/AsyncMsgNotifyBasedScheduler.cpp`、`src/graph/service/`
 

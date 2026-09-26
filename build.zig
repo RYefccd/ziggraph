@@ -81,6 +81,37 @@ pub fn build(b: *std.Build) void {
         wal_cmd.addArgs(args);
     }
 
+    // M6 服务端/客户端:zig build serve / zig build q
+    const serve_exe = b.addExecutable(.{
+        .name = "ziggraph-serve",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/serve_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ziggraph", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(serve_exe);
+    const serve_step = b.step("serve", "Build the query server");
+    serve_step.dependOn(&b.addInstallArtifact(serve_exe, .{}).step);
+
+    const q_exe = b.addExecutable(.{
+        .name = "ziggraph-q",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/q_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ziggraph", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(q_exe);
+    const q_step = b.step("q", "Build the query client");
+    q_step.dependOn(&b.addInstallArtifact(q_exe, .{}).step);
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business
