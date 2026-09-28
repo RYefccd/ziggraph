@@ -189,6 +189,68 @@ fn runKind(w: anytype, io: Io, cfg: Config, kind: []const u8) !void {
         try w.print("avg {d:.2} ms/query({d:.1} Mpop/s 量级参考)\n", .{ @as(f64, @floatFromInt(total_ns)) / 1e6 / @as(f64, @floatFromInt(cfg.srcs)), 0.0 });
     }
 
+    // --- M8:向量化松弛实验(gather 墙)---
+    try w.print("\n[dijkstra-vec] 同源对照(gather 墙实验)\n", .{});
+    {
+        const d1 = try a.alloc(f64, nverts);
+        const d2 = try a.alloc(f64, nverts);
+        var total_scalar: u64 = 0;
+        var total_vec: u64 = 0;
+        var run: usize = 0;
+        while (run < 2) : (run += 1) {
+            const src: u32 = @intCast(rng.next() % nverts);
+            t0 = nowNs(io);
+            try zg.algo.sp.dijkstra(galloc, pg, src, d1);
+            total_scalar += nowNs(io) - t0;
+            t0 = nowNs(io);
+            try zg.algo.sp.dijkstraVec(galloc, pg, src, d2);
+            total_vec += nowNs(io) - t0;
+            for (0..nverts) |i| {
+                if (@abs(d1[i] - d2[i]) > 1e-6) @panic("dijkstraVec 结果不一致");
+            }
+        }
+        try w.print("scalar {d:.0} ms vs vec {d:.0} ms(比值 {d:.2}x;~1.0 = gather 墙实锤)\n", .{ @as(f64, @floatFromInt(total_scalar)) / 2e6, @as(f64, @floatFromInt(total_vec)) / 2e6, @as(f64, @floatFromInt(total_scalar)) / @as(f64, @floatFromInt(total_vec)) });
+    }
+
+    // --- M8:双向 Dijkstra ---
+    try w.print("\n[dijkstra-bi] {d} 个随机 (src,dst) 对:单向 vs 双向\n", .{cfg.pairs});
+    {
+        const rw = try zg.algo.sp.ReverseWeighted.build(a, pg);
+        const d_full = try a.alloc(f64, nverts);
+        var uni_total: u64 = 0;
+        var bi_total: u64 = 0;
+        var settled_sum: u64 = 0;
+        var uni_settled_sum: u64 = 0;
+        for (0..cfg.pairs) |_| {
+            const s: u32 = @intCast(rng.next() % nverts);
+            const t: u32 = @intCast(rng.next() % nverts);
+            t0 = nowNs(io);
+            try zg.algo.sp.dijkstra(galloc, pg, s, d_full);
+            uni_total += nowNs(io) - t0;
+            var uni_settled: u64 = 0;
+            for (d_full) |x| {
+                if (x != std.math.inf(f64)) uni_settled += 1;
+            }
+            uni_settled_sum += uni_settled;
+            t0 = nowNs(io);
+            const bi = try zg.algo.sp.bidirectionalDijkstra(galloc, pg, &rw, s, t);
+            bi_total += nowNs(io) - t0;
+            if (bi.dist != std.math.inf(f64)) {
+                // 正确性硬校验:与单向逐对一致
+                if (@abs(bi.dist - d_full[t]) > 1e-6) @panic("bi dijkstra 与单向不一致");
+                settled_sum += bi.settled_total;
+            }
+        }
+        try w.print("uni avg {d:.2} ms/pair, bi avg {d:.2} ms/pair(比值 {d:.2}x,越大越好)\n", .{
+            @as(f64, @floatFromInt(uni_total)) / 1e6 / @as(f64, @floatFromInt(cfg.pairs)),
+            @as(f64, @floatFromInt(bi_total)) / 1e6 / @as(f64, @floatFromInt(cfg.pairs)),
+            @as(f64, @floatFromInt(uni_total)) / @as(f64, @floatFromInt(bi_total)),
+        });
+        if (uni_settled_sum > 0) {
+            try w.print("settled 树占比(双向/单向)avg {d:.3}\n", .{ @as(f64, @floatFromInt(settled_sum)) / @as(f64, @floatFromInt(uni_settled_sum)) });
+        }
+    }
+
     // --- 双向 BFS ---
     try w.print("\n[bibfs] {d} 个随机 (src,dst) 对:visited 比与时间\n", .{cfg.pairs});
     {

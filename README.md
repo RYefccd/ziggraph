@@ -67,4 +67,7 @@ M3 新增:语义对齐 openCypher 的变长 WHERE(过滤绑定终点,
 
 **M7 实测**(scale 20, 3 跳, 传输量 SG/PD): 幂律图 **193MB/1.9MB(103×)**; 均匀图 13.2/4.7MB(**结论反转**, PD 反超)——分布式策略必须跟着度分布走。
 
-深化方向自选: WSL2 外部对照(RocksDB/LDBC/perf-stat)、向量化松弛 Dijkstra、mini-Cascades 优化器。
+**M8 实测**(深化一, Dijkstra): 双向 Dijkstra **41.7×/180×**(幂律/均匀);
+向量化松弛仅 1.18×/1.08×——gather 墙实锤(SIMD 救不了随机访存,工业界因此走 delta-stepping)。
+
+深化方向自选: WSL2 外部对照(RocksDB/LDBC/perf-stat)、delta-stepping、mini-Cascades 优化器。
