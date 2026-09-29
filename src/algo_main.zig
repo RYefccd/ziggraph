@@ -251,6 +251,37 @@ fn runKind(w: anytype, io: Io, cfg: Config, kind: []const u8) !void {
         }
     }
 
+    // --- M9.2:delta-stepping Δ 扫描(U 形曲线)---
+    try w.print("\n[delta-stepping] 全源 SSSP,Δ 扫描\n", .{});
+    {
+        // 粗 Δ(1/4、1/2)在 scale 20 会因同桶级联 OOM(109M 条 × 16B = 1.7GB,
+        // v1/v2 两版都实测到)——扫描只到 1/8,右半 U 形以数字记录在 ROADMAP
+        const deltas = [_]f64{ 1.0 / 64.0, 1.0 / 32.0, 1.0 / 16.0, 1.0 / 8.0 };
+        const d_heap = try a.alloc(f64, nverts);
+        const d_delta = try a.alloc(f64, nverts);
+        const src: u32 = @intCast(rng.next() % nverts);
+        // 堆基线(同源)
+        t0 = nowNs(io);
+        try zg.algo.sp.dijkstra(galloc, pg, src, d_heap);
+        const heap_baseline_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
+        try w.print("堆基线:{d:.2} ms/源\n", .{heap_baseline_ms});
+
+        try w.print("{s:>10} {s:>12} {s:>9} {s:>9} {s:>9} {s:>9} {s:>8}\n", .{ "delta", "ms/source", "vs heap", "same-bkt", "forward", "expired", "buckets" });
+        for (deltas) |delta| {
+            t0 = nowNs(io);
+            try zg.algo.delta.sssp(galloc, pg, src, delta, d_delta, null);
+            const ns = nowNs(io) - t0;
+            // 正确性硬校验
+            for (0..nverts) |i| {
+                if (@abs(d_heap[i] - d_delta[i]) > 1e-6) @panic("delta-stepping 与堆版不一致");
+            }
+            var st: zg.algo.delta.Stats = .{};
+            try zg.algo.delta.sssp(galloc, pg, src, delta, d_delta, &st);
+            const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+            try w.print("{d:>10.5} {d:>12.2} {d:>8.2}x {d:>9} {d:>9} {d:>9} {d:>8}\n", .{ delta, ms, heap_baseline_ms / ms, st.same_bucket, st.forward, st.expired, st.bucket_count });
+        }
+    }
+
     // --- 双向 BFS ---
     try w.print("\n[bibfs] {d} 个随机 (src,dst) 对:visited 比与时间\n", .{cfg.pairs});
     {
