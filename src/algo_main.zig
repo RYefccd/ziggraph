@@ -282,6 +282,37 @@ fn runKind(w: anytype, io: Io, cfg: Config, kind: []const u8) !void {
         }
     }
 
+    // --- M9.3:并行 delta-stepping(Δ=1/32 谷底;堆基线见上节)---
+    try w.print("\n[delta-par] 并行版(Δ=1/32)\n", .{});
+    {
+        const pool0 = try zg.exec.parallel.Pool.init(galloc, 1);
+        defer pool0.deinit();
+        // 串行口径对照(并行版 nt=1)
+        t0 = nowNs(io);
+        const d_par = try galloc.alloc(f64, nverts);
+        try zg.algo.par_delta.ssspParallel(galloc, pool0, pg, 0, 1.0 / 32.0, d_par, .{}, null);
+        const serial_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
+        try w.print("par-1T(串行口径) {d:.2} ms/源;正确性", .{serial_ms});
+        const heap_ref = try galloc.alloc(f64, nverts);
+        try zg.algo.sp.dijkstra(galloc, pg, 0, heap_ref);
+        for (0..nverts) |i| {
+            if (@abs(heap_ref[i] - d_par[i]) > 1e-6) @panic("par-delta 与堆版不一致");
+        }
+        try w.print(" OK\n", .{});
+
+        for ([_]usize{ 2, 4, 8 }) |nth| {
+            const pool = try zg.exec.parallel.Pool.init(galloc, nth);
+            defer pool.deinit();
+            t0 = nowNs(io);
+            try zg.algo.par_delta.ssspParallel(galloc, pool, pg, 0, 1.0 / 32.0, d_par, .{}, null);
+            const ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
+            for (0..nverts) |i| {
+                if (@abs(heap_ref[i] - d_par[i]) > 1e-6) @panic("par-delta 与堆版不一致");
+            }
+            try w.print("par-{d}T {d:.2} ms/源(vs 1T {d:.2}x)\n", .{ nth, ms, serial_ms / ms });
+        }
+    }
+
     // --- 双向 BFS ---
     try w.print("\n[bibfs] {d} 个随机 (src,dst) 对:visited 比与时间\n", .{cfg.pairs});
     {
